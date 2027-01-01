@@ -79,10 +79,26 @@ involved.
 | `src/eventthread.cpp` | `platform/eventthread3ds.cpp` | buttons and circle pad as a game controller, APT loop |
 | `src/filesystem/filesystemImpl.cpp` | `platform/filesystemImpl3ds.cpp` | POSIX and `sdmc:/` paths instead of ghc::filesystem |
 | `src/system/systemImpl.cpp` | `platform/systemImpl3ds.cpp` | system language from the console settings |
-| `src/audio/*.cpp` (OpenAL) | `platform/audio3ds.cpp` | silent for now; ndsp later |
+| `src/audio/*.cpp` (OpenAL) | `platform/audio3ds.cpp` | ndsp, see Audio below |
 | `src/net/net.cpp` (cpp-httplib) | `platform/net3ds.cpp` | HTTPLite raises "not available" |
 | `src/display/gl/gl-fun.cpp` | `display/gl3ds.cpp` | the GL function table (see above) |
 
+- **Audio** (`platform/audio3ds.cpp`, ndsp; needs the DSP firmware `sdmc:/3ds/dspfirm.cdc`,
+  without it the game runs silently):
+  - BGM, BGS and ME are streamed (one channel each, 4 wave buffers of 4096 frames) by an audio
+    thread on the New 3DS core 2 (else core 1, else the app core); SE are decoded once into a
+    3 MiB cache in linear memory and play on 8 channels (the oldest gives way).
+  - Formats: Ogg Vorbis (Tremor, `vorbisidec`) and PCM WAV (8/16 bit). MIDI is not played (no
+    synthesizer on the 3DS): the rmxp3ds converter renders it to Ogg Vorbis. Files the runtime
+    cannot play are skipped with one line on stderr; a missing file raises as upstream.
+  - As upstream: the same file and pitch again only changes the volume, pitch 50–150 %, Vorbis
+    `LOOPSTART`/`LOOPLENGTH`, a 1 s fade in when a position is given, the ME pauses the BGM
+    (200 ms fade out, 1 s fade in), `bgm_pos` in seconds. One BGM track (no mkxp-z tracks).
+  - Differs from upstream on purpose: `LOOPSTART=0` with `LOOPLENGTH` loops `0..LOOPLENGTH`
+    (upstream needs both non-zero and otherwise loops the whole file; the rmxp3ds converter
+    writes it for rendered MIDI so the reverb tail stays outside the loop), and `LOOPSTART`
+    alone loops from there to the end of the file.
+  - Not yet: SE decoding runs on the Ruby thread at the first play of a sound (cached after).
 - **Native Essentials map renderer** (`display/tilerenderer.{h,cpp}`, Ruby class
   `PortalXPTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
   `TilemapRenderer`. The rmxp3ds patch `patches/essentials-v21/tilemap_renderer.rb` (preload
@@ -110,6 +126,14 @@ involved.
     a bitmap with the same box (`fill_rect` then fills only a quarter).
   - `src/display/gl/texpool.h`: the pool of disposed bitmaps keeps 4 MB instead of 20 MB.
   - `src/display/tilemap.cpp`: tile texture insets stay half a texel below 1:1 scaling.
+  - `src/display/font.cpp`: a font with a positive hhea descender (Essentials' "Power Green" and
+    "Power Clear") gets it negated before SDL_ttf computes its metrics. FreeType takes it as is,
+    so `text_size` reported 62.5 % of the line height and Essentials cut every line in half;
+    Windows (RGSS) uses the OS/2 win metrics instead.
+  - `src/display/sprite.cpp`: bilinear scaling (`bitmapSmoothScaling[Down]` 1) also applies to
+    sprites with tone, colour, bush or opacity. Upstream falls back to nearest there and logs a
+    "BUG" line per draw, although bilinear is only a texture filter; the shader-based methods
+    still fall back.
   - Hires with a scaling factor below 1, which upstream does not handle:
     - `src/display/graphics.cpp` `ScreenScene`: the scene geometry stays in game coordinates
       (sprite and viewport culling, plane size); the ping-pong buffer size drives the GL
@@ -159,9 +183,20 @@ involved.
   | D-pad or circle pad | directions |
 
   These are mkxp-z's default controller bindings.
+- **Saves:** `System.data_directory` is `sdmc:/portal-xp/saves/<game folder>`, without a slash at the end.
+- **File access** (the SD card is slow, above all to look names up):
+  - `src/filesystem/filesystem.cpp`: each directory is listed once and the listing is kept. A name that
+    is not in it makes the engine list the directory again.
+  - `File.exist?` and `FileTest.exist?` answer from those listings for `Graphics/`, `Audio/`, `Fonts/`
+    and `Game.rgss*`. A file that a script writes there with `File.open` is not noticed.
+  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 10 MiB of linear memory), and bitmaps of the same image over 1024 px
+    share it. Such images are packed while they load (`display/packedimage.h`): one byte per pixel and a
+    palette for every 32 rows, without changing colors, a quarter of the memory. Linear memory is 40 MB. Smaller images go
+    straight to their texture while they are read, 32 rows at a time (`PackedImage::Sink`). When a texture does not fit, `gl3ds.cpp`
+    packs unused ones into the heap (`storeUnused`) and moves the rest together (`compactLinear`). When an image does not fit in memory, unused bitmaps are collected and it is tried again.
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
-    `sdmc:/portal-xp/mkxp-stderr.txt`. The shutdown writes one `exit: <step>` line per step (flushed),
+    `sdmc:/portal-xp/mkxp-stderr.txt` (the run before: `mkxp-stderr-previous.txt`). The shutdown writes one `exit: <step>` line per step (flushed),
     ending with `exit: clean shutdown` after `C3D_Fini` (`gl3dsShutdown`) and `gfxExit`. When the
     system closes the app (HOME Menu, power button), draws and presents stop at once
     (`gl3dsCloseRequested`), and `gl3dsShutdown` waits at most 2 s for the GPU before `C3D_Fini`:
@@ -169,6 +204,8 @@ involved.
     the GPU is still busy, citro3d is left as it is (`exit: GPU still busy ...`). As a last resort
     a watchdog (`platform/exitwatch.h`) ends the process 8 s after the close request and logs the
     step it was stuck at; the system then reports an error and restarts.
+  - Slow loads are noted there as `slow: <what> <file> <ms> ms` when they take 100 ms or more
+    (`platform/slowlog.h`): bitmap loads from files, BGM/BGS/ME starts, SE decoding.
   - Message boxes (`print`, `msgbox`) are printed on the bottom-screen console and do not block. A
     blocking box needs the renderer.
   - When the game ends with an error (initialisation error, uncaught Ruby exception: hook in

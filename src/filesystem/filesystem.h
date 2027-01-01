@@ -77,6 +77,17 @@ public:
 	/* Does not perform extension supplementing */
 	bool exists(const char *filename);
 
+#ifdef __3DS__
+	/* mkxp-z-3ds: whether a path exists, from the directory listings openRead keeps. Only answers
+	 * for the folders a game does not write to (Graphics, Audio, Fonts) and for Game.rgss*;
+	 * UNKNOWN for everything else. */
+	enum Existence { UNKNOWN, MISSING, PRESENT };
+	Existence assetExists(const char *filename);
+
+	/* Call after writing a file with the engine: forgets the kept listings */
+	void forgetListings();
+#endif
+
 	const char *desensitize(const char *filename);
 
 private:

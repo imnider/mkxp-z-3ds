@@ -32,6 +32,7 @@ RB_METHOD(portalxpProfileRead) {
 	rb_hash_aset(h, rb_str_new_cstr("linear_free_kb"), UINT2NUM(linearSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("vram_free_kb"), UINT2NUM(vramSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_used_kb"), UINT2NUM((unsigned)mi.uordblks / 1024));
+	rb_hash_aset(h, rb_str_new_cstr("heap_total_kb"), UINT2NUM((unsigned)envGetHeapSize() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_free_kb"), UINT2NUM((unsigned)mi.fordblks / 1024));
 	unsigned lin, vram, count, dead;
 	gl3dsTextureStats(&lin, &vram, &count, &dead);
@@ -42,8 +43,14 @@ RB_METHOD(portalxpProfileRead) {
 	return h;
 }
 
+static VALUE textureSizes(VALUE)
+{
+	return rb_str_new_cstr(gl3dsTextureSizes().c_str());
+}
+
 void portalxpProfileBindingInit()
 {
 	VALUE mod = rb_define_module("PortalXPProfile");
+	rb_define_module_function(mod, "texture_sizes", RUBY_METHOD_FUNC(textureSizes), 0);
 	_rb_define_module_function(mod, "read", portalxpProfileRead);
 }

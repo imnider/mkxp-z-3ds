@@ -41,6 +41,10 @@ public:
 	void release(TEXFBO &obj);
 
 	void disable();
+#ifdef __3DS__
+	/* mkxp-z-3ds: deletes the objects kept for reuse */
+	void clear();
+#endif
 
 private:
 	TexPoolPrivate *p;

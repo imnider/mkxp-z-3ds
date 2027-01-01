@@ -42,11 +42,15 @@
 // libctru: size of the main thread's stack (the event loop needs little).
 extern "C" {
 u32 __stacksize__ = 256 * 1024;
+// Linear memory (textures, vertices, sound); the heap gets the rest, 75 MB on a New 3DS. libctru's
+// default of 32 MB is not enough for an Essentials battle with the bag open.
+u32 __ctru_linear_heap_size = 40 * 1024 * 1024;
 }
 
 namespace {
 const size_t RGSS_STACK_SIZE = 1024 * 1024;
 const char *const STDERR_FILE = "sdmc:/portal-xp/mkxp-stderr.txt";
+const char *const STDERR_PREVIOUS = "sdmc:/portal-xp/mkxp-stderr-previous.txt"; // the run before this one
 
 const s64 EXIT_WATCHDOG_S = 8;
 const char *volatile exitStage = "running";
@@ -68,6 +72,20 @@ void startWatchdog() {
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 	if (!threadCreate(watchdogFun, nullptr, 8 * 1024, std::max<s32>(0x18, prio - 2), -2, true))
 		fprintf(stderr, "exit: cannot start the watchdog\n");
+}
+
+// Where the game saves (System.data_directory): sdmc:/portal-xp/saves/<game folder>, apart from the
+// game so that replacing its folder keeps the saves. SDL's default is sdmc:/3ds/<title>/. No slash at
+// the end, because games append "/Game.rxdata".
+std::string saveDirectory(std::string gameDir) {
+	while (!gameDir.empty() && gameDir.back() == '/') gameDir.pop_back();
+	std::string dir = "sdmc:/portal-xp/saves";
+	mkdir("sdmc:/portal-xp", 0777);
+	mkdir(dir.c_str(), 0777);
+	dir += "/" + gameDir.substr(gameDir.find_last_of("/:") + 1);
+	if (mkdir(dir.c_str(), 0777) != 0 && errno != EEXIST)
+		fprintf(stderr, "cannot create %s: %s\n", dir.c_str(), strerror(errno));
+	return dir;
 }
 
 // RGSS thread: GL table, shared state (filesystem, graphics, input, audio, fonts), then the
@@ -111,6 +129,8 @@ int main(int argc, char *argv[]) {
 	mkdir("sdmc:/portal-xp", 0777);
 	// Always the SD card, never the 3dslink host: libctru's connect blocks, so a PC that does not
 	// answer left the console on a black screen that ignored HOME.
+	remove(STDERR_PREVIOUS);
+	rename(STDERR_FILE, STDERR_PREVIOUS);
 	if (freopen(STDERR_FILE, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
 
 	int status = 0;
@@ -147,6 +167,7 @@ int main(int argc, char *argv[]) {
 		} catch (const Exception &exc) {
 			error = exc.msg;
 		}
+		conf->customDataPath = saveDirectory(gameDirStr);
 		// rmxp3ds D15: render the game screen at 3DS height. mkxp-z's Hires mode scales the screen
 		// buffers by framebufferScalingFactor (bitmaps keep their size, hook in bitmap.cpp); the
 		// default factor fits RGSS1's 640x480 into 240 lines, mkxp.json can set another one.

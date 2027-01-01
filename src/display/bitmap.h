@@ -28,6 +28,11 @@
 
 #include "sigslot/signal.hpp"
 
+#ifdef __3DS__
+#include <memory>
+class PackedImage;
+#endif
+
 class Font;
 class ShaderBase;
 struct TEXFBO;
@@ -76,6 +81,9 @@ struct ChildPublic
     // If the child won't even be visible, then we can skip all drawing operations for it.
     bool isVisible;
     
+    // mkxp-z-3ds: the child has another texture, of another size. Cleared by the Sprite.
+    bool resized = false;
+
     ChildPublic()
     :
     width(0),
@@ -113,8 +121,13 @@ public:
 	~Bitmap();
 
 	void initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega = false);
+#ifdef __3DS__
+	/* mkxp-z-3ds: see packedimage.h */
+	void initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hiresBitmap);
+	std::shared_ptr<const PackedImage> packedImage() const; /* null if this bitmap has none */
+#endif
 
-	Bitmap *spawnChild();
+	Bitmap *spawnChild(bool forSprite = false);
 	ChildPublic *getChildInfo();
 	void childUpdate();
 
@@ -249,6 +262,10 @@ public:
 	static int maxSize();
 
     void assumeRubyGC();
+#ifdef __3DS__
+    /* mkxp-z-3ds: drops image data kept only for speed */
+    static void freeCaches();
+#endif
 
 private:
 	void releaseResources();

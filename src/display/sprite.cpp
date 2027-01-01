@@ -226,9 +226,10 @@ struct SpritePrivate
 			trans.setOrigin(Vec2(shared.offset.x, shared.offset.y));
 		if (trans.getScale().x != shared.zoom.x || trans.getScale().y != shared.zoom.y)
 			trans.setScale(Vec2(shared.zoom.x, shared.zoom.y));
-		if (srcRect.x != shared.srcRect.x || srcRect.y != shared.srcRect.y ||
+		if (shared.resized || srcRect.x != shared.srcRect.x || srcRect.y != shared.srcRect.y ||
 		    srcRect.w != shared.srcRect.w || srcRect.h != shared.srcRect.h)
 		{
+			shared.resized = false;
 			srcRect = shared.srcRect;
 			onSrcRectChange();
 		}
@@ -712,7 +713,7 @@ void Sprite::setBitmap(Bitmap *bitmap)
     
     if (bitmap->isMega())
     {
-        p->bitmap = bitmap->spawnChild();
+        p->bitmap = bitmap->spawnChild(true);
         p->srcRect = p->bitmap->rect();
     }
     
@@ -1000,7 +1001,10 @@ void Sprite::draw()
 
     if (renderEffect)
     {
-        if (scalingMethod != NearestNeighbor)
+        // mkxp-z-3ds: bilinear is a texture filter and works with this shader too (rmxp3ds
+        // converts with bitmapSmoothScalingDown 1: text sprites with opacity or tone stay legible
+        // at the 3DS scale); only the shader-based methods fall back, as upstream.
+        if (scalingMethod != NearestNeighbor && scalingMethod != Bilinear)
         {
             Debug() << "BUG: Smooth SpriteShader not implemented:" << scalingMethod;
             scalingMethod = NearestNeighbor;
@@ -1047,7 +1051,10 @@ void Sprite::draw()
     }
     else if (p->opacity != 255)
     {
-        if (scalingMethod != NearestNeighbor)
+        // mkxp-z-3ds: bilinear is a texture filter and works with this shader too (rmxp3ds
+        // converts with bitmapSmoothScalingDown 1: text sprites with opacity or tone stay legible
+        // at the 3DS scale); only the shader-based methods fall back, as upstream.
+        if (scalingMethod != NearestNeighbor && scalingMethod != Bilinear)
         {
             Debug() << "BUG: Smooth AlphaSpriteShader not implemented:" << scalingMethod;
             scalingMethod = NearestNeighbor;

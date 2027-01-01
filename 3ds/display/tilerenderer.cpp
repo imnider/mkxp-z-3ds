@@ -6,6 +6,7 @@
 #include "tilerenderer.h"
 
 #include "bitmap.h"
+#include "packedimage.h"
 #include "etc.h"
 #include "etc-internal.h"
 #include "gl-util.h"
@@ -39,6 +40,7 @@ const int TILE = 32;
 const int PAGE = 1024;
 const int SLOTS_PER_ROW = PAGE / TILE;
 const int SLOTS_PER_PAGE = SLOTS_PER_ROW * SLOTS_PER_ROW;
+const unsigned KEEP_FRAMES = 120;
 const int AUTOTILE_IDS = 48;
 const int TILESET_START = 384;
 const int MAX_PRIORITY = 7;
@@ -57,11 +59,14 @@ struct Source
 	double frameSeconds = 0.25;
 	/* tileset: n -> slot; block: f*48+k -> slot; single: f -> slot; -1 until first drawn */
 	std::vector<int> slots;
+	std::vector<unsigned> lastUse; /* frame each tile was last drawn in; autotiles: each sub-tile */
 	/* Source image (RGBA8): tiles are composed and uploaded to the atlas on first use, so only
-	 * the tiles a map shows take texture memory. Mega bitmaps (above 1024 px, CPU surfaces) are
-	 * read in place: the caller keeps the bitmap alive until removeSource. Other bitmaps are
+	 * the tiles a map shows take texture memory. Packed bitmaps (PNG over
+	 * 1024 px) are shared; other mega bitmaps (CPU surfaces) are read in place: the caller keeps
+	 * the bitmap alive until removeSource. Other bitmaps are
 	 * copied (they are GPU textures, at most 1024x1024). */
 	const uint8_t *data = nullptr;
+	std::shared_ptr<const PackedImage> packed; /* instead of data, shared with the bitmap */
 	int pitch = 0;
 	std::vector<uint8_t> own;
 	int width = 0, height = 0;
@@ -74,7 +79,7 @@ struct Source
 void blitTile(const Source &s, uint8_t *dst, int dx, int dy, int sx, int sy, int w, int h)
 {
 	for (int y = 0; y < h; ++y) {
-		if (!s.data) {
+		if (!s.data && !s.packed) {
 			memset(dst + ((dy + y) * TILE + dx) * 4, 0, (size_t)w * 4);
 			continue;
 		}
@@ -83,7 +88,10 @@ void blitTile(const Source &s, uint8_t *dst, int dx, int dy, int sx, int sy, int
 		for (int x = 0; x < w; ++x) {
 			int xx = sx + x;
 			if (xx >= 0 && yy >= 0 && xx < s.width && yy < s.height)
-				memcpy(d + x * 4, s.data + (size_t)yy * s.pitch + xx * 4, 4);
+				if (s.packed)
+					s.packed->copyRow(xx, yy, 1, (uint32_t *)(d + x * 4));
+				else
+					memcpy(d + x * 4, s.data + (size_t)yy * s.pitch + xx * 4, 4);
 			else
 				memset(d + x * 4, 0, 4);
 		}
@@ -101,6 +109,7 @@ struct TileRendererPrivate
 
 	std::vector<TEX::ID> pages;
 	std::vector<int> freeSlots;   /* slot = page * SLOTS_PER_PAGE + index */
+	unsigned frame = KEEP_FRAMES; /* updates so far */
 	std::vector<Source> sources;
 
 	int cols, rows;               /* screen grid */
@@ -116,8 +125,22 @@ struct TileRendererPrivate
 	TileRendererPrivate(Viewport *vp);
 	~TileRendererPrivate();
 
+	/* Takes the slots of tiles not drawn for KEEP_FRAMES. Without this the atlas ends up with every
+	 * tile of every map the player has walked on: 16 MB and more in Essentials' tilesets. */
+	void freeUnusedSlots()
+	{
+		for (Source &s : sources)
+			for (size_t i = 0; i < s.slots.size(); ++i)
+				if (s.slots[i] >= 0 && s.lastUse[i % s.lastUse.size()] + KEEP_FRAMES <= frame) {
+					freeSlots.push_back(s.slots[i]);
+					s.slots[i] = -1;
+				}
+	}
+
 	int allocSlot()
 	{
+		if (freeSlots.empty())
+			freeUnusedSlots();
 		if (freeSlots.empty()) {
 			TEX::ID tex = TEX::gen();
 			TEX::bind(tex);
@@ -158,6 +181,7 @@ struct TileRendererPrivate
 	{
 		if (index < 0 || index >= (int)s.slots.size())
 			return -1;
+		s.lastUse[index % s.lastUse.size()] = frame;
 		if (s.slots[index] >= 0)
 			return s.slots[index];
 		if (s.autotile) {
@@ -379,8 +403,11 @@ int TileRenderer::addSource(Bitmap *bitmap, SourceKind kind, double frameSeconds
 	s.frameSeconds = frameSeconds;
 	s.width = bitmap->width();
 	s.height = bitmap->height();
-	bool inPlace = bitmap->isMega() && bitmap->megaSurface();
-	if (inPlace) {
+	s.packed = bitmap->packedImage();
+	bool inPlace = s.packed || (bitmap->isMega() && bitmap->megaSurface());
+	if (s.packed) {
+		/* nothing to copy */
+	} else if (inPlace) {
 		SDL_Surface *surf = bitmap->megaSurface();
 		s.data = static_cast<const uint8_t *>(surf->pixels);
 		s.pitch = surf->pitch;
@@ -409,6 +436,8 @@ int TileRenderer::addSource(Bitmap *bitmap, SourceKind kind, double frameSeconds
 		s.expanded = (s.height == 192);
 		s.slots.assign((size_t)s.frames * AUTOTILE_IDS, -1);
 	}
+
+	s.lastUse.assign(!s.autotile ? s.slots.size() : s.single ? 1 : AUTOTILE_IDS, 0);
 
 	int handle = -1;
 	for (size_t i = 0; i < p->sources.size() && handle < 0; ++i)
@@ -454,6 +483,7 @@ void TileRenderer::update(const std::vector<MapInput> &maps, int pixelX, int pix
 {
 	guardDisposed();
 	const int cols = p->cols, rows = p->rows;
+	++p->frame;
 	std::fill(p->cells.begin(), p->cells.end(), TileRendererPrivate::Cell{-1, 0});
 
 	for (const MapInput &m : maps) {

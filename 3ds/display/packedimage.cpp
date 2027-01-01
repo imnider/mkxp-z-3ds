@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// packedimage.cpp: see packedimage.h.
+#include "packedimage.h"
+
+#include <3ds.h>
+#include <png.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <new>
+
+namespace {
+void readPng(png_structp png, png_bytep data, png_size_t size) {
+	SDL_RWops *ops = static_cast<SDL_RWops *>(png_get_io_ptr(png));
+	if (SDL_RWread(ops, data, 1, size) != size) png_error(png, "file ends too early");
+}
+
+void onError(png_structp png, png_const_charp message) {
+	*static_cast<std::string *>(png_get_error_ptr(png)) = message;
+	png_longjmp(png, 1);
+}
+
+void onWarning(png_structp, png_const_charp) {}
+
+uint32_t bigEndian(const uint8_t *b) {
+	return (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+}
+} // namespace
+
+const int PackedImage::STRIP;
+
+bool PackedImage::allowGaps = false;
+
+uint32_t *PackedImage::rowBuffer() {
+	static uint32_t buffer[1024 * STRIP];
+	return buffer;
+}
+
+PackedImage::Block &PackedImage::Block::operator=(Block &&o) noexcept {
+	std::swap(data, o.data);
+	std::swap(size, o.size);
+	std::swap(linear, o.linear);
+	return *this;
+}
+
+void PackedImage::Block::reset() {
+	if (linear) linearFree(data);
+	else free(data);
+	data = nullptr;
+	size = 0;
+}
+
+void PackedImage::Block::allocate(size_t bytes, bool preferLinear, bool heapOnly) {
+	reset();
+	// what textures should still find free
+	const size_t LINEAR_RESERVE = 10u << 20;
+	linear = preferLinear && !heapOnly && linearSpaceFree() >= LINEAR_RESERVE + bytes;
+	data = static_cast<uint8_t *>(linear ? linearAlloc(bytes) : malloc(bytes));
+	if (!data && !heapOnly) {
+		linear = !linear;
+		data = static_cast<uint8_t *>(linear ? linearAlloc(bytes) : malloc(bytes));
+	}
+	if (!data) {
+		linear = false;
+		throw std::bad_alloc();
+	}
+	size = bytes;
+}
+
+PackedImage::Strip PackedImage::pack(const uint32_t *pixels, size_t count, bool heapOnly) {
+	Strip s;
+	size_t same = 1;
+	while (same < count && pixels[same] == pixels[0]) same++;
+	if (same == count) {
+		s.color = pixels[0];
+		return s;
+	}
+	const size_t PALETTE_BYTES = 256 * 4;
+	s.block.allocate(PALETTE_BYTES + count, false, heapOnly);
+	uint32_t *colors = (uint32_t *)s.block.data;
+	uint8_t *index = s.block.data + PALETTE_BYTES;
+	memset(colors, 0, PALETTE_BYTES);
+	int used = 0;
+	int16_t table[1024]; // color -> palette entry, open addressing
+	memset(table, -1, sizeof table);
+	uint32_t last = ~pixels[0];
+	uint8_t lastIndex = 0;
+	for (size_t i = 0; i < count; i++) {
+		const uint32_t color = pixels[i];
+		if (color != last) {
+			uint32_t slot = (color * 2654435761u) >> 22;
+			while (table[slot] >= 0 && colors[table[slot]] != color) slot = (slot + 1) & 1023;
+			if (table[slot] < 0) {
+				if (used == 256) {
+					s.block.allocate(count * 4, true, heapOnly);
+					memcpy(s.block.data, pixels, count * 4);
+					s.kind = Strip::PIXELS;
+					return s;
+				}
+				table[slot] = (int16_t)used;
+				colors[used++] = color;
+			}
+			last = color;
+			lastIndex = (uint8_t)table[slot];
+		}
+		index[i] = lastIndex;
+	}
+	s.kind = Strip::PALETTE;
+	return s;
+}
+
+std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &error, Sink *sink) {
+	// signature, IHDR length and type, width, height, depth, color type, compression, filter, interlace
+	uint8_t head[29];
+	const bool whole = SDL_RWread(&ops, head, 1, sizeof head) == sizeof head;
+	SDL_RWseek(&ops, 0, RW_SEEK_SET);
+	if (!whole || png_sig_cmp(head, 0, 8) || memcmp(head + 12, "IHDR", 4)) return nullptr;
+	const uint32_t width = bigEndian(head + 16), height = bigEndian(head + 20);
+	if (head[28] != 0 || !width || !height || width > 32768 || height > 1u << 20) return nullptr;
+
+	// everything with a destructor lives outside the part that libpng can jump out of
+	auto image = std::make_shared<PackedImage>();
+	image->w = (int)width;
+	image->h = (int)height;
+	image->strips.reserve((height + STRIP - 1) / STRIP);
+	// a texture's width fits in the static buffer: no large block for the images loaded during play
+	Block wide;
+	if (width > 1024) wide.allocate((size_t)width * STRIP * 4, true, false);
+	uint32_t *const rows = wide.data ? (uint32_t *)wide.data : rowBuffer();
+	png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &error, onError, onWarning);
+	png_infop info = png ? png_create_info_struct(png) : nullptr;
+	if (!info) {
+		png_destroy_read_struct(&png, nullptr, nullptr);
+		error = "Out of memory";
+		return nullptr;
+	}
+	if (setjmp(png_jmpbuf(png))) {
+		png_destroy_read_struct(&png, &info, nullptr);
+		return nullptr;
+	}
+	png_set_read_fn(png, &ops, readPng);
+	png_read_info(png, info);
+	png_set_expand(png);
+	png_set_strip_16(png);
+	png_set_gray_to_rgb(png);
+	png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+	png_read_update_info(png, info);
+	if (png_get_rowbytes(png, info) != (size_t)width * 4) png_error(png, "unexpected pixel format");
+	const bool direct = sink && sink->begin((int)width, (int)height);
+	bool full = false, packing = true;
+	int gaps = 0;
+	size_t bytes = 0;
+	for (uint32_t y = 0; y < height && !full; y += STRIP) {
+		const uint32_t n = std::min<uint32_t>(STRIP, height - y);
+		for (uint32_t i = 0; i < n; i++) png_read_row(png, (png_bytep)&rows[(size_t)i * width], nullptr);
+		if (direct) sink->rows((int)y, (int)n, rows);
+		if (!packing) continue;
+		try {
+			image->strips.push_back(pack(rows, (size_t)n * width, false));
+			bytes += image->strips.back().block.size;
+			packing = !direct || sink->keep(bytes);
+		} catch (const std::bad_alloc &) {
+			if (!direct && allowGaps) {
+				image->strips.push_back(Strip());
+				gaps++;
+				continue;
+			}
+			packing = false;
+			full = !direct;
+		}
+		if (!packing) std::vector<Strip>().swap(image->strips);
+	}
+	png_destroy_read_struct(&png, &info, nullptr);
+	if (gaps) fprintf(stderr, "out of memory: %d of %d strips of an image left out\n", gaps, (int)image->strips.size());
+	if (full) {
+		error = "Out of memory";
+		return nullptr;
+	}
+	return image;
+}
+
+std::shared_ptr<PackedImage> PackedImage::fromPixels(const uint32_t *pixels, int width, int height, bool heapOnly) {
+	auto image = std::make_shared<PackedImage>();
+	image->w = width;
+	image->h = height;
+	image->strips.reserve((height + STRIP - 1) / STRIP);
+	for (int y = 0; y < height; y += STRIP)
+		image->strips.push_back(pack(pixels + (size_t)y * width, (size_t)std::min(STRIP, height - y) * width, heapOnly));
+	return image;
+}
+
+std::shared_ptr<PackedImage> PackedImage::mapped(uint32_t (*change)(uint32_t, float), float by) const {
+	auto image = std::make_shared<PackedImage>();
+	image->w = w;
+	image->h = h;
+	image->strips.resize(strips.size());
+	for (size_t i = 0; i < strips.size(); i++) {
+		const Strip &from = strips[i];
+		Strip &to = image->strips[i];
+		to.kind = from.kind;
+		to.color = change(from.color, by);
+		if (from.kind == Strip::ONE_COLOR) continue;
+		to.block.allocate(from.block.size, from.kind == Strip::PIXELS, false);
+		memcpy(to.block.data, from.block.data, from.block.size);
+		uint32_t *colors = (uint32_t *)to.block.data;
+		const size_t count = from.kind == Strip::PALETTE ? 256 : from.block.size / 4;
+		uint32_t last = 0, lastChanged = change(0, by);
+		for (size_t k = 0; k < count; k++) {
+			if (colors[k] != last) {
+				last = colors[k];
+				lastChanged = change(last, by);
+			}
+			colors[k] = lastChanged;
+		}
+	}
+	return image;
+}
+
+size_t PackedImage::bytes() const {
+	size_t sum = 0;
+	for (const Strip &s : strips) sum += s.block.size;
+	return sum;
+}
+
+void PackedImage::copyRow(int x, int y, int count, uint32_t *out) const {
+	const Strip &s = strips[y / STRIP];
+	const size_t at = (size_t)(y % STRIP) * w + x;
+	const uint32_t *colors = (const uint32_t *)s.block.data;
+	if (s.kind == Strip::ONE_COLOR) {
+		std::fill(out, out + count, s.color);
+	} else if (s.kind == Strip::PIXELS) {
+		memcpy(out, colors + at, (size_t)count * 4);
+	} else {
+		const uint8_t *index = s.block.data + 256 * 4 + at;
+		for (int i = 0; i < count; i++) out[i] = colors[index[i]];
+	}
+}

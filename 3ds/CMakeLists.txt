@@ -96,7 +96,8 @@ list(TRANSFORM UPSTREAM_SOURCES PREPEND "${MKXP_ROOT}/")
 set(PLATFORM_SOURCES
   platform/main3ds.cpp platform/eventthread3ds.cpp platform/filesystemImpl3ds.cpp
   platform/systemImpl3ds.cpp platform/audio3ds.cpp platform/net3ds.cpp platform/gamepicker.cpp
-  display/gl3ds.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
+  platform/memory3ds.cpp
+  display/gl3ds.cpp display/packedimage.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
   display/frameprofile.cpp)
 
 add_executable(mkxp-z ${UPSTREAM_SOURCES} ${PLATFORM_SOURCES})
@@ -111,12 +112,18 @@ target_include_directories(mkxp-z PRIVATE
   "${MKXP_ROOT}/src/display/libnsgif/utils" "${MKXP_ROOT}/src/etc" "${MKXP_ROOT}/src/filesystem"
   "${MKXP_ROOT}/src/input" "${MKXP_ROOT}/src/net" "${MKXP_ROOT}/src/system" "${MKXP_ROOT}/src/util"
   "${MKXP_ROOT}/src/util/sigslot" "${MKXP_ROOT}/src/util/sigslot/adapter" "${MKXP_ROOT}/binding"
-  "${CMAKE_CURRENT_SOURCE_DIR}/ruby/shim/include" "${CMAKE_CURRENT_SOURCE_DIR}/display")
+  "${CMAKE_CURRENT_SOURCE_DIR}/ruby/shim/include" "${CMAKE_CURRENT_SOURCE_DIR}/display"
+  "${CMAKE_CURRENT_SOURCE_DIR}/platform")
 target_include_directories(mkxp-z SYSTEM PRIVATE
   "${DEPS3DS_DIR}/include/SDL2" "${DEPS3DS_DIR}/include/uchardet" "${DEPS3DS_DIR}/include/pixman-1"
   ${FREETYPE_INCLUDE_DIRS} ${PHYSFS_INCLUDE_DIRS}
   "${RUBY3DS_DIR}/build/.ext/include/arm-eabi" "${RUBY3DS_DIR}/src/include")
 target_compile_options(mkxp-z PRIVATE -Wno-deprecated-declarations)
+# The heap continues in linear memory when it has no room: platform/memory3ds.cpp.
+foreach(name malloc calloc realloc memalign posix_memalign aligned_alloc free malloc_usable_size
+        linearAlloc linearMemAlign linearFree linearSpaceFree abort)
+  target_link_options(mkxp-z PRIVATE "-Wl,--wrap=${name}")
+endforeach()
 # Static libraries reference each other (Ruby, SDL, FreeType); one link group resolves any order.
 target_link_libraries(mkxp-z PRIVATE
   -Wl,--start-group
@@ -131,7 +138,7 @@ target_link_libraries(mkxp-z PRIVATE
   "${RUBY3DS_DIR}/shim/librb3dsshim.a"
   "${DEPS3DS_DIR}/lib/libSDL2_ttf.a" "${DEPS3DS_DIR}/lib/libSDL2_image.a" "${DEPS3DS_DIR}/lib/libSDL2.a"
   "${DEPS3DS_DIR}/lib/libuchardet.a" "${DEPS3DS_DIR}/lib/libpixman-1.a"
-  ${PHYSFS_STATIC_LDFLAGS} png16 jpeg ${FREETYPE_STATIC_LDFLAGS} iconv z m citro3d
+  ${PHYSFS_STATIC_LDFLAGS} png16 jpeg ${FREETYPE_STATIC_LDFLAGS} iconv z m citro3d vorbisidec ogg
   -Wl,--end-group)
 
 ctr_generate_smdh(mkxp-z.smdh

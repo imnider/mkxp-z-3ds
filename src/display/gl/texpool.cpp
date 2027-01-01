@@ -25,6 +25,9 @@
 #include "glstate.h"
 #include "boost-hash.h"
 #include "debugwriter.h"
+#ifdef __3DS__
+#include "gl3ds.h"
+#endif
 
 #include <list>
 #include <utility>
@@ -150,6 +153,15 @@ void TexPool::release(TEXFBO &obj)
 		return;
 	}
 
+#ifdef __3DS__
+	/* mkxp-z-3ds: a texture that got no memory would stay empty for whoever reuses it */
+	if (!gl3dsTextureReady(obj.tex.gl))
+	{
+		TEXFBO::fini(obj);
+		return;
+	}
+#endif
+
 	if (p->disabled)
 	{
 		/* If we're disabled, delete without caching */
@@ -212,5 +224,18 @@ void TexPool::disable()
 {
 	p->disabled = true;
 }
+
+#ifdef __3DS__
+void TexPool::clear()
+{
+	std::list<TEXFBO> objs;
+	objs.swap(p->priorityQueue);
+	p->poolHash.clear();
+	p->memSize = 0;
+	p->objCount = 0;
+	for (TEXFBO &obj : objs)
+		TEXFBO::fini(obj);
+}
+#endif
 
 

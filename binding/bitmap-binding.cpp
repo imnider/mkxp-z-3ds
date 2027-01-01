@@ -22,6 +22,9 @@
 #include "binding-types.h"
 #include "binding-util.h"
 #include "bitmap.h"
+#ifdef __3DS__
+#include "packedimage.h"
+#endif
 #include "disposable-binding.h"
 #include "exception.h"
 #include "font.h"
@@ -73,7 +76,39 @@ RB_METHOD_GUARD(bitmapInitialize) {
         char *filename;
         rb_get_args(argc, argv, "z", &filename RB_ARG_END);
         
+#ifdef __3DS__
+        // mkxp-z-3ds: large images may not fit until unused ones are gone. Free what can be loaded
+        // again, collect bitmaps the game dropped without dispose, and try once more.
+        bool retry = false;
+        GFX_GUARD_EXC(
+            try {
+                b = new Bitmap(filename);
+            } catch (const Exception &exc) {
+                if (exc.type != Exception::SDLError) throw;
+                retry = true;
+            } catch (const std::bad_alloc &) {
+                retry = true;
+            })
+        if (retry) {
+            fprintf(stderr, "loading %s failed: freeing memory and trying again\n", filename);
+            Bitmap::freeCaches();
+            rb_gc_start();
+            PackedImage::allowGaps = true;
+            GFX_GUARD_EXC(
+                try {
+                    b = new Bitmap(filename);
+                    PackedImage::allowGaps = false;
+                } catch (const Exception &) {
+                    PackedImage::allowGaps = false;
+                    throw;
+                } catch (const std::bad_alloc &) {
+                    PackedImage::allowGaps = false;
+                    throw Exception(Exception::MKXPError, "Out of memory loading image '%s'", filename);
+                })
+        }
+#else
         GFX_GUARD_EXC(b = new Bitmap(filename);)
+#endif
     } else {
         int width, height;
         rb_get_args(argc, argv, "ii", &width, &height RB_ARG_END);
@@ -230,7 +265,7 @@ RB_METHOD_GUARD(bitmapGetPixel) {
     rb_get_args(argc, argv, "ii", &x, &y RB_ARG_END);
     
     Color value;
-    if (b->surface() || b->megaSurface())
+    if (b->surface() || b->isMega())
         value = b->getPixel(x, y);
     else
         GFX_GUARD_EXC(value = b->getPixel(x, y););
