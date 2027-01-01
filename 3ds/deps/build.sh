@@ -96,11 +96,11 @@ mirror() {
 fetch() {
   local name="$1" url="$2" sum="$3" alt
   if [ -f "$DL/$name" ] && echo "$sum  $DL/$name" | sha256sum -c --quiet - 2>/dev/null; then return; fi
-  if ! curl -fsSL --retry 3 -o "$DL/$name.part" "$url"; then
+  if ! curl -fsSL --connect-timeout 10 --retry 3 -o "$DL/$name.part" "$url"; then
     alt="$(mirror "$name")"
     [ -n "$alt" ] || { echo "build.sh: cannot download $url" >&2; exit 1; }
     echo "build.sh: $url failed, trying $alt" >&2
-    curl -fsSL --retry 3 -o "$DL/$name.part" "$alt"
+    curl -fsSL --connect-timeout 10 --retry 3 -o "$DL/$name.part" "$alt"
     url="$alt"
   fi
   echo "$sum  $DL/$name.part" | sha256sum -c --quiet - \
