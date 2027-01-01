@@ -160,7 +160,7 @@ involved.
 
   These are mkxp-z's default controller bindings.
 - **Logs and messages:**
-  - Without 3dslink, stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
+  - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
     `sdmc:/rmxp3ds/mkxp-stderr.txt`.
   - Message boxes (`print`, `msgbox`) are printed on the bottom-screen console and do not block. A
     blocking box needs the renderer.
