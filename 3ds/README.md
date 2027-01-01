@@ -79,10 +79,26 @@ involved.
 | `src/eventthread.cpp` | `platform/eventthread3ds.cpp` | buttons and circle pad as a game controller, APT loop |
 | `src/filesystem/filesystemImpl.cpp` | `platform/filesystemImpl3ds.cpp` | POSIX and `sdmc:/` paths instead of ghc::filesystem |
 | `src/system/systemImpl.cpp` | `platform/systemImpl3ds.cpp` | system language from the console settings |
-| `src/audio/*.cpp` (OpenAL) | `platform/audio3ds.cpp` | silent for now; ndsp later |
+| `src/audio/*.cpp` (OpenAL) | `platform/audio3ds.cpp` | ndsp, see Audio below |
 | `src/net/net.cpp` (cpp-httplib) | `platform/net3ds.cpp` | HTTPLite raises "not available" |
 | `src/display/gl/gl-fun.cpp` | `display/gl3ds.cpp` | the GL function table (see above) |
 
+- **Audio** (`platform/audio3ds.cpp`, ndsp; needs the DSP firmware `sdmc:/3ds/dspfirm.cdc`,
+  without it the game runs silently):
+  - BGM, BGS and ME are streamed (one channel each, 4 wave buffers of 4096 frames) by an audio
+    thread on the New 3DS core 2 (else core 1, else the app core); SE are decoded once into a
+    3 MiB cache in linear memory and play on 8 channels (the oldest gives way).
+  - Formats: Ogg Vorbis (Tremor, `vorbisidec`) and PCM WAV (8/16 bit). MIDI is not played (no
+    synthesizer on the 3DS): the rmxp3ds converter renders it to Ogg Vorbis. Files the runtime
+    cannot play are skipped with one line on stderr; a missing file raises as upstream.
+  - As upstream: the same file and pitch again only changes the volume, pitch 50–150 %, Vorbis
+    `LOOPSTART`/`LOOPLENGTH`, a 1 s fade in when a position is given, the ME pauses the BGM
+    (200 ms fade out, 1 s fade in), `bgm_pos` in seconds. One BGM track (no mkxp-z tracks).
+  - Differs from upstream on purpose: `LOOPSTART=0` with `LOOPLENGTH` loops `0..LOOPLENGTH`
+    (upstream needs both non-zero and otherwise loops the whole file; the rmxp3ds converter
+    writes it for rendered MIDI so the reverb tail stays outside the loop), and `LOOPSTART`
+    alone loops from there to the end of the file.
+  - Not yet: SE decoding runs on the Ruby thread at the first play of a sound (cached after).
 - **Native Essentials map renderer** (`display/tilerenderer.{h,cpp}`, Ruby class
   `PortalXPTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
   `TilemapRenderer`. The rmxp3ds patch `patches/essentials-v21/tilemap_renderer.rb` (preload
@@ -177,6 +193,8 @@ involved.
     the GPU is still busy, citro3d is left as it is (`exit: GPU still busy ...`). As a last resort
     a watchdog (`platform/exitwatch.h`) ends the process 8 s after the close request and logs the
     step it was stuck at; the system then reports an error and restarts.
+  - Slow loads are noted there as `slow: <what> <file> <ms> ms` when they take 100 ms or more
+    (`platform/slowlog.h`): bitmap loads from files, BGM/BGS/ME starts, SE decoding.
   - Message boxes (`print`, `msgbox`) are printed on the bottom-screen console and do not block. A
     blocking box needs the renderer.
   - When the game ends with an error (initialisation error, uncaught Ruby exception: hook in
