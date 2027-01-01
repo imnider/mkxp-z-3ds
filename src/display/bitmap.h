@@ -139,6 +139,8 @@ public:
 	DECL_ATTR(Hires, Bitmap*)
 	void setLores(Bitmap *lores);
 	bool isMega() const;
+	// Larger than a texture: planes, windows and sprites show a child of it (spawnChild)
+	bool needsChild() const;
     bool isAnimated() const;
 
 	IntRect rect() const;

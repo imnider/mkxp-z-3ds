@@ -2,6 +2,7 @@
 // packedimage.cpp: see packedimage.h.
 #include "packedimage.h"
 
+#include "gl3ds.h"
 #include "pngreader.h"
 
 #include <3ds.h>
@@ -72,7 +73,8 @@ void PackedImage::Block::allocate(size_t bytes, bool preferLinear, bool heapOnly
 	const size_t LINEAR_RESERVE = 10u << 20;
 	linear = preferLinear && !heapOnly && linearSpaceFree() >= LINEAR_RESERVE + bytes;
 	data = static_cast<uint8_t *>(linear ? linearAlloc(bytes) : malloc(bytes));
-	if (!data && !heapOnly) {
+	for (int tries = 0; !data && !heapOnly && tries < 3; tries++) {
+		if (tries == 1 && !gl3dsFreeUnused()) break;
 		linear = !linear;
 		data = static_cast<uint8_t *>(linear ? linearAlloc(bytes) : malloc(bytes));
 	}
@@ -259,6 +261,11 @@ std::shared_ptr<PackedImage> PackedImage::mapped(uint32_t (*change)(uint32_t, fl
 	image->w = w;
 	image->h = h;
 	image->strips.resize(strips.size());
+	// the last colors changed: an image repeats its own
+	struct Changed {
+		uint32_t from, to;
+	};
+	std::vector<Changed> known(1024, Changed{0, change(0, by)});
 	for (size_t i = 0; i < strips.size(); i++) {
 		const Strip &from = strips[i];
 		Strip &to = image->strips[i];
@@ -269,13 +276,11 @@ std::shared_ptr<PackedImage> PackedImage::mapped(uint32_t (*change)(uint32_t, fl
 		memcpy(to.block.data, from.block.data, from.block.size);
 		uint32_t *colors = (uint32_t *)to.block.data;
 		const size_t count = from.kind == Strip::PALETTE ? 256 : from.block.size / 4;
-		uint32_t last = 0, lastChanged = change(0, by);
 		for (size_t k = 0; k < count; k++) {
-			if (colors[k] != last) {
-				last = colors[k];
-				lastChanged = change(last, by);
-			}
-			colors[k] = lastChanged;
+			const uint32_t color = colors[k];
+			Changed &c = known[(color * 2654435761u) >> 22];
+			if (c.from != color) c = {color, change(color, by)};
+			colors[k] = c.to;
 		}
 	}
 	return image;

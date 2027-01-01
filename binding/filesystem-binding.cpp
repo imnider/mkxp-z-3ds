@@ -299,6 +299,22 @@ static VALUE customProc(VALUE arg, VALUE proc) {
 }
 #endif
 
+#ifdef __3DS__
+/* mkxp-z-3ds: Marshal.dump(object, file) writes many small pieces, and each costs as much as a large one
+ * on the SD card. Write the result at once. */
+RB_METHOD(_marshalDump) {
+    VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
+    const ID dump = rb_intern("_mkxp_dump_alias");
+    if (argc < 2 || !RB_TYPE_P(argv[1], T_FILE))
+        return rb_funcall2(marsh, dump, argc, argv);
+    VALUE args[] = {argv[0], argc > 2 ? argv[2] : INT2FIX(-1)};
+    VALUE data = rb_funcall2(marsh, dump, 2, args);
+    rb_io_binmode(argv[1]);
+    rb_io_write(argv[1], data);
+    return argv[1];
+}
+#endif
+
 RB_METHOD(_marshalLoad) {
     RB_UNUSED_PARAM;
 #if RAPI_FULL < 270
@@ -376,5 +392,9 @@ void fileIntBindingInit() {
     VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
     rb_define_alias(rb_singleton_class(marsh), "_mkxp_load_alias", "load");
     _rb_define_module_function(marsh, "load", _marshalLoad);
+#ifdef __3DS__
+    rb_define_alias(rb_singleton_class(marsh), "_mkxp_dump_alias", "dump");
+    _rb_define_module_function(marsh, "dump", _marshalDump);
+#endif
 #endif
 }

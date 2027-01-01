@@ -816,7 +816,7 @@ void Window::setContents(Bitmap *value)
 
 	p->contentsDispCon = value->wasDisposed.connect(&WindowPrivate::contentsDisposal, p);
 
-	if (value->isMega())
+	if (value->needsChild())
 	{
 		p->contents = value->spawnChild();
 		

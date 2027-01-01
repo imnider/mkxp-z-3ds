@@ -1675,6 +1675,22 @@ void gl3dsUploadBegin(int width, int height) {
 	texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 }
 
+bool gl3dsFreeUnused() {
+	GpuScope lock;
+	bool any = !st.deadTextures.empty() || !st.deadTargets.empty();
+	if (any) syncGpu();
+	while (Bitmap::freeOldestCached()) any = true;
+	return any;
+}
+
+bool gl3dsCanDrawInto(int width, int height) {
+	// a render target is one block, and VRAM is two separate banks of 3 MB
+	size_t pw = 8, ph = 8;
+	while (pw < (size_t)width) pw *= 2;
+	while (ph < (size_t)height) ph *= 2;
+	return pw * ph * 4 <= 3u << 20;
+}
+
 void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels) {
 	PortalXPProfileScope prof_(RP_GLUPLOAD);
 	Tex *t = usable(st.boundTex[st.activeUnit]);

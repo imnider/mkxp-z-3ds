@@ -172,6 +172,18 @@ static void gif_bitmap_modified(void *bitmap)
 
 // --------------------
 
+/* Whether a bitmap of this size stays in main memory (a "mega surface"): no texture holds it, or on the
+ * 3DS nothing could be drawn into the texture */
+static bool tooLarge(int width, int height)
+{
+    const int most = glState.caps.maxTexSize;
+#ifdef __3DS__
+    if (!gl3dsCanDrawInto(width, height))
+        return true;
+#endif
+    return width > most || height > most;
+}
+
 struct BitmapPrivate
 {
     Bitmap *self;
@@ -269,10 +281,14 @@ struct BitmapPrivate
     /* In the child of a sprite: the part it shows. gl is then the part's, ownGl the child's own. */
     bool showsParts = false;
     std::shared_ptr<Part> part;
+
+    /* All of an image in main memory, for planes, windows and transitions */
+    std::shared_ptr<Part> wholePart;
     TEXFBO ownGl;
 
     void clearParts()
     {
+        wholePart.reset();
         parts.clear();
         recentParts.clear();
         recentPartBytes = 0;
@@ -383,6 +399,14 @@ struct BitmapPrivate
     }
     
     TEXFBO &getGLTypes() {
+#ifdef __3DS__
+        if (isMega() && fitsTexture())
+        {
+            if (!wholePart)
+                wholePart = getPart(IntRect(0, 0, self->width(), self->height()));
+            return wholePart->tex;
+        }
+#endif
         return (animation.enabled) ? animation.currentFrame() : gl;
     }
     
@@ -500,12 +524,13 @@ struct BitmapPrivate
             shader.setTexSize(Vec2i(cframe.width, cframe.height));
             return;
         }
-        TEX::bind(gl.tex);
+        const TEXFBO &shown = getGLTypes();
+        TEX::bind(shown.tex);
         if (selfLores && substituteLoresSize) {
             shader.setTexSize(Vec2i(selfLores->width(), selfLores->height()));
         }
         else {
-            shader.setTexSize(Vec2i(gl.width, gl.height));
+            shader.setTexSize(Vec2i(shown.width, shown.height));
         }
     }
     
@@ -538,6 +563,12 @@ struct BitmapPrivate
         if (packed) return true;
 #endif
         return megaSurface;
+    }
+
+    /* Whether one texture can show all of it */
+    bool fitsTexture() const
+    {
+        return self->width() <= glState.caps.maxTexSize && self->height() <= glState.caps.maxTexSize;
     }
 
     /* Call before changing megaSurface, or for code that needs it: unpacks a packed image */
@@ -710,7 +741,7 @@ struct ImageStore
 
     static bool isLarge(const PackedImage &image)
     {
-        return image.width() > glState.caps.maxTexSize || image.height() > glState.caps.maxTexSize;
+        return tooLarge(image.width(), image.height());
     }
 
     /* Frees the one not used for longest, except those used often (see uses). False if there is none. */
@@ -785,7 +816,7 @@ struct TextureSink : PackedImage::Sink
 
     bool begin(int width, int height) override
     {
-        if (width > glState.caps.maxTexSize || height > glState.caps.maxTexSize) return false;
+        if (tooLarge(width, height)) return false;
         try
         {
             tex = shState->texPool().request(width, height);
@@ -1113,7 +1144,7 @@ Bitmap::Bitmap(int width, int height, bool isHires)
         hiresBitmap->setLores(this);
     }
 
-    if (width > glState.caps.maxTexSize || height > glState.caps.maxTexSize || (hiresBitmap && hiresBitmap->isMega()))
+    if (tooLarge(width, height) || (hiresBitmap && hiresBitmap->isMega()))
     {
         p = new BitmapPrivate(this);
         SDL_Surface *surface = SDL_CreateRGBSurface(0, width, height, p->format->BitsPerPixel,
@@ -1169,7 +1200,7 @@ Bitmap::Bitmap(void *pixeldata, int width, int height)
     
     memcpy(surface->pixels, pixeldata, width*height*(p->format->BitsPerPixel/8));
     
-    if (surface->w > glState.caps.maxTexSize || surface->h > glState.caps.maxTexSize)
+    if (tooLarge(surface->w, surface->h))
     {
         p = new BitmapPrivate(this);
         p->megaSurface = surface;
@@ -1258,6 +1289,9 @@ Bitmap::Bitmap(const Bitmap &other, int frame)
         }
         GLMeta::blitRectangle(rect(), rect());
         GLMeta::blitEnd();
+#ifdef __3DS__
+        p->origin = other.p->origin; /* the same pixels */
+#endif
     }
     else {
         Debug() << "BUG: High-res Bitmap from animation not tested";
@@ -1420,7 +1454,7 @@ void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool for
 {
     p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
     
-    if (imgSurf->w > glState.caps.maxTexSize || imgSurf->h > glState.caps.maxTexSize || forceMega)
+    if (tooLarge(imgSurf->w, imgSurf->h) || forceMega)
     {
         /* Mega surface */
 
@@ -1539,6 +1573,18 @@ struct ChildPrivate
     }
 };
 
+/* The texture for what is visible of a larger bitmap */
+static Vec2i childSize(const Bitmap &parent)
+{
+    Vec2i size(std::min(parent.width(), glState.caps.maxTexSize), std::min(parent.height(), glState.caps.maxTexSize));
+#ifdef __3DS__
+    /* it is drawn into. Still larger than the screen of a game. */
+    if (!gl3dsCanDrawInto(size.x, size.y))
+        size.y = 512;
+#endif
+    return size;
+}
+
 Bitmap *Bitmap::spawnChild(bool forSprite)
 {
     Bitmap *child;
@@ -1567,9 +1613,8 @@ Bitmap *Bitmap::spawnChild(bool forSprite)
 #endif
     else
     {
-        int childWidth = std::min(width(), glState.caps.maxTexSize);
-        int childHeight = std::min(height(), glState.caps.maxTexSize);
-        child = new Bitmap(childWidth, childHeight, true);
+        const Vec2i size = childSize(*this);
+        child = new Bitmap(size.x, size.y, true);
     }
     
     
@@ -1681,8 +1726,8 @@ void Bitmap::childUpdate()
             return;
         }
         /* More than a texture holds: a texture of the largest size, with what is on the screen */
-        const int fullWidth = std::min(pChild->parent->width(), maxSize);
-        const int fullHeight = std::min(pChild->parent->height(), maxSize);
+        const Vec2i full = childSize(*pChild->parent);
+        const int fullWidth = full.x, fullHeight = full.y;
         if (p->part)
         {
             p->gl = p->ownGl;
@@ -2101,6 +2146,17 @@ bool Bitmap::isMega() const{
     guardDisposed();
     
     return p->isMega();
+}
+
+bool Bitmap::needsChild() const
+{
+    guardDisposed();
+    
+#ifdef __3DS__
+    return p->isMega() && !p->fitsTexture();
+#else
+    return p->isMega();
+#endif
 }
 
 bool Bitmap::isAnimated() const {
@@ -2882,9 +2938,15 @@ void Bitmap::blur()
             tmpWidth = ceil((float) width() / widthMult) + (buffer * 2);
             bufferX = buffer;
         }
-        if(height() > glState.caps.maxTexSize)
+        int maxHeight = glState.caps.maxTexSize;
+#ifdef __3DS__
+        /* pieces that can be drawn into, with their borders */
+        if (tooLarge(std::min(width(), glState.caps.maxTexSize), std::min(height(), glState.caps.maxTexSize)))
+            maxHeight = 480;
+#endif
+        if(height() > maxHeight)
         {
-            heightMult = ceil((float) height() / (glState.caps.maxTexSize - (buffer * 2)));
+            heightMult = ceil((float) height() / (maxHeight - (buffer * 2)));
             tmpHeight = ceil((float) height() / heightMult) + (buffer * 2);
             bufferY = buffer;
         }
@@ -2994,6 +3056,13 @@ void Bitmap::radialBlur(int angle, int divisions)
 {
     guardDisposed();
     
+#ifdef __3DS__
+    if (p->isMega() && p->fitsTexture())
+    {
+        fprintf(stderr, "radial blur: %dx%d is too large, left as it is\n", width(), height());
+        return;
+    }
+#endif
     GUARD_MEGA;
     GUARD_ANIMATED;
     
@@ -3446,6 +3515,20 @@ static uint32_t changeHue(uint32_t color, float by)
     }
     return out;
 }
+
+static void changeHues(uint32_t *pixels, size_t count, float by)
+{
+    uint32_t last = 0, lastChanged = changeHue(0, by);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (pixels[i] != last)
+        {
+            last = pixels[i];
+            lastChanged = changeHue(last, by);
+        }
+        pixels[i] = lastChanged;
+    }
+}
 #endif
 
 void Bitmap::hueChange(int hue)
@@ -3478,7 +3561,27 @@ void Bitmap::hueChange(int hue)
         p->onModified();
         return;
     }
-    if (!p->megaSurface)
+    if (p->megaSurface)
+    {
+        changeHues((uint32_t *)p->megaSurface->pixels, (size_t)p->megaSurface->pitch / 4 * height(), by);
+        p->onModified();
+        return;
+    }
+    /* from the image file when it is still known: no waiting for the GPU to read the texture */
+    if (std::shared_ptr<const PackedImage> source = p->origin.lock())
+    {
+        try
+        {
+            const std::shared_ptr<PackedImage> turned = source->mapped(changeHue, by);
+            TEX::bind(p->gl.tex);
+            gl3dsUploadPacked(*turned);
+            p->onModified();
+            return;
+        }
+        catch (const std::bad_alloc &)
+        {
+        }
+    }
     {
         uint32_t *rows = PackedImage::rowBuffer();
         for (int y = 0; y < height(); y += PackedImage::STRIP)
@@ -3488,16 +3591,7 @@ void Bitmap::hueChange(int hue)
             glState.viewport.pushSet(IntRect(0, 0, width(), height()));
             gl.ReadPixels(0, y, width(), n, GL_RGBA, GL_UNSIGNED_BYTE, rows);
             glState.viewport.pop();
-            uint32_t last = 0, lastChanged = changeHue(0, by);
-            for (size_t i = 0; i < (size_t)n * width(); ++i)
-            {
-                if (rows[i] != last)
-                {
-                    last = rows[i];
-                    lastChanged = changeHue(last, by);
-                }
-                rows[i] = lastChanged;
-            }
+            changeHues(rows, (size_t)n * width(), by);
             TEX::bind(p->gl.tex);
             gl3dsUploadRows(y, width(), n, rows);
         }
@@ -4289,7 +4383,7 @@ SDL_Surface *Bitmap::megaSurface() const
 
 void Bitmap::ensureNonMega() const
 {
-    if (isDisposed())
+    if (isDisposed() || !needsChild())
         return;
     
     GUARD_MEGA;

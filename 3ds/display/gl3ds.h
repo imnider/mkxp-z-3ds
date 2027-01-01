@@ -30,6 +30,13 @@ void gl3dsUploadPacked(const PackedImage &image);
 void gl3dsUploadBegin(int width, int height);
 void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels);
 
+// Gives back the memory of textures that are deleted but that the GPU may still be reading, and of images
+// kept for speed. False if there was nothing. Only for the RGSS thread.
+bool gl3dsFreeUnused();
+
+// Whether a texture for a bitmap of this size can be drawn into: it must fit in one bank of VRAM.
+bool gl3dsCanDrawInto(int width, int height);
+
 // What the heap can still give, in bytes (in pieces).
 size_t gl3dsHeapFree();
 

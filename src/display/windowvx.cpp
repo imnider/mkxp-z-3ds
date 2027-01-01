@@ -1002,7 +1002,7 @@ void WindowVX::setContents(Bitmap *value)
 
 	p->contentsDispCon = value->wasDisposed.connect(&WindowVXPrivate::contentsDisposal, p);
 
-	if (value->isMega())
+	if (value->needsChild())
 	{
 		p->contents = value->spawnChild();
 		
