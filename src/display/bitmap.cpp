@@ -33,7 +33,7 @@
 #include <pixman.h>
 
 #ifdef __3DS__
-#include "slowlog.h"
+#include "slowlog.h" // and <3ds.h>
 #include "packedimage.h"
 #include "gl3ds.h"
 // mkxp-z-3ds: Hires mode only sets the screen resolution (rmxp3ds D15: the game screen is
@@ -653,8 +653,16 @@ struct ImageStore
         known[name] = image;
         const size_t size = image->bytes();
         if (isLarge(*image) || size > MAX_IMAGE_BYTES) return;
-        while (!recent.empty() && (bytes + size > MAX_BYTES || gl3dsHeapFree() < HEAP_RESERVE)) dropLast();
-        if (gl3dsHeapFree() < HEAP_RESERVE) return;
+        /* asked once: it goes through all free blocks of the heap */
+        const uint64_t t = svcGetSystemTick();
+        size_t room = gl3dsHeapFree();
+        PackedImage::times.memory += svcGetSystemTick() - t;
+        while (!recent.empty() && (bytes + size > MAX_BYTES || room < HEAP_RESERVE))
+        {
+            room += recent.back()->bytes();
+            dropLast();
+        }
+        if (room < HEAP_RESERVE) return;
         recent.push_front(image);
         bytes += size;
     }
@@ -686,6 +694,7 @@ struct TextureSink : PackedImage::Sink
 {
     TEXFBO tex;
     bool used = false;
+    bool roomToKeep = false;
 
     bool begin(int width, int height) override
     {
@@ -699,6 +708,10 @@ struct TextureSink : PackedImage::Sink
             return false;
         }
         used = true;
+        /* once for each image: asking goes through all free blocks of the heap */
+        const uint64_t t = svcGetSystemTick();
+        roomToKeep = gl3dsHeapFree() >= ImageStore::HEAP_RESERVE;
+        PackedImage::times.memory += svcGetSystemTick() - t;
         TEX::bind(tex.tex);
         gl3dsUploadBegin(width, height);
         return true;
@@ -709,7 +722,7 @@ struct TextureSink : PackedImage::Sink
     }
     bool keep(size_t bytes) override
     {
-        return bytes <= ImageStore::MAX_IMAGE_BYTES && gl3dsHeapFree() >= ImageStore::HEAP_RESERVE;
+        return bytes <= ImageStore::MAX_IMAGE_BYTES && roomToKeep;
     }
     void release()
     {

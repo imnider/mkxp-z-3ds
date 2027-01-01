@@ -88,8 +88,12 @@ involved.
   - BGM, BGS and ME are streamed (one channel each, 4 wave buffers of 4096 frames) by an audio
     thread on the New 3DS core 2 (else core 1, else the app core); SE are decoded once into a
     3 MiB cache in linear memory and play on 8 channels (the oldest gives way).
-  - Formats: Ogg Vorbis (Tremor, `vorbisidec`) and PCM WAV (8/16 bit). MIDI is not played (no
-    synthesizer on the 3DS): the rmxp3ds converter renders it to Ogg Vorbis. Files the runtime
+  - Formats: Ogg Vorbis (Tremor, `vorbisidec`) and PCM WAV (8/16 bit). MIDI is played with a
+    SoundFont 2 bank by `platform/midi/midisynth.cpp`: TinySoundFont (MIT, changed: see the top of
+    `midi/tsf.h`) and TinyMidiLoader (zlib), on the audio thread, 32728 Hz, 40 voices at most.
+    The bank is `midiSoundFont` of `mkxp.json`, else `soundfont.sf2` of the game, else
+    `sdmc:/portal-xp/soundfont.sf2`. Only the samples of the song are read into memory. Controller
+    111 marks the start of the loop. No reverb, chorus or SoundFont modulators. Files the runtime
     cannot play are skipped with one line on stderr; a missing file raises as upstream.
   - As upstream: the same file and pitch again only changes the volume, pitch 50–150 %, Vorbis
     `LOOPSTART`/`LOOPLENGTH`, a 1 s fade in when a position is given, the ME pauses the BGM

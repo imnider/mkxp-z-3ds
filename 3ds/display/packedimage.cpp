@@ -14,7 +14,10 @@
 namespace {
 void readPng(png_structp png, png_bytep data, png_size_t size) {
 	SDL_RWops *ops = static_cast<SDL_RWops *>(png_get_io_ptr(png));
-	if (SDL_RWread(ops, data, 1, size) != size) png_error(png, "file ends too early");
+	const uint64_t t = svcGetSystemTick();
+	const bool whole = SDL_RWread(ops, data, 1, size) == size;
+	PackedImage::times.read += svcGetSystemTick() - t;
+	if (!whole) png_error(png, "file ends too early");
 }
 
 void onError(png_structp png, png_const_charp message) {
@@ -32,6 +35,7 @@ uint32_t bigEndian(const uint8_t *b) {
 const int PackedImage::STRIP;
 
 bool PackedImage::allowGaps = false;
+PackedImage::Times PackedImage::times;
 
 uint32_t *PackedImage::rowBuffer() {
 	static uint32_t buffer[1024 * STRIP];
@@ -154,12 +158,18 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 	size_t bytes = 0;
 	for (uint32_t y = 0; y < height && !full; y += STRIP) {
 		const uint32_t n = std::min<uint32_t>(STRIP, height - y);
+		const uint64_t t0 = svcGetSystemTick(), read = times.read;
 		for (uint32_t i = 0; i < n; i++) png_read_row(png, (png_bytep)&rows[(size_t)i * width], nullptr);
+		const uint64_t t1 = svcGetSystemTick();
+		times.decode += t1 - t0 - (times.read - read);
 		if (direct) sink->rows((int)y, (int)n, rows);
+		const uint64_t t2 = svcGetSystemTick();
+		times.upload += t2 - t1;
 		if (!packing) continue;
 		try {
 			image->strips.push_back(pack(rows, (size_t)n * width, false));
 			bytes += image->strips.back().block.size;
+			times.pack += svcGetSystemTick() - t2;
 			packing = !direct || sink->keep(bytes);
 		} catch (const std::bad_alloc &) {
 			if (!direct && allowGaps) {
@@ -173,6 +183,7 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 		if (!packing) std::vector<Strip>().swap(image->strips);
 	}
 	png_destroy_read_struct(&png, &info, nullptr);
+	times.images++;
 	if (gaps) fprintf(stderr, "out of memory: %d of %d strips of an image left out\n", gaps, (int)image->strips.size());
 	if (full) {
 		error = "Out of memory";

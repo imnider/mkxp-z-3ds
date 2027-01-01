@@ -4,6 +4,11 @@
 
 #include "binding-util.h"
 #include "gl3ds.h"
+#include "packedimage.h"
+#include "audiotimes.h"
+#include "memory3ds.h"
+#include "midi/midisynth.h"
+#include <memory>
 
 #include <3ds.h>
 #include <malloc.h>
@@ -28,12 +33,30 @@ RB_METHOD(portalxpProfileRead) {
 	}
 	frames = 0;
 	/* memory now, in KiB: linear (textures, command buffers), VRAM, heap (malloc) */
+	const int counted = (int)heapFreeBytes();
 	struct mallinfo mi = mallinfo();
 	rb_hash_aset(h, rb_str_new_cstr("linear_free_kb"), UINT2NUM(linearSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("vram_free_kb"), UINT2NUM(vramSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_used_kb"), UINT2NUM((unsigned)mi.uordblks / 1024));
+	rb_hash_aset(h, rb_str_new_cstr("heap_count_error_kb"), INT2NUM(((int)(envGetHeapSize() - mi.uordblks) - counted) / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_total_kb"), UINT2NUM((unsigned)envGetHeapSize() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_free_kb"), UINT2NUM((unsigned)mi.fordblks / 1024));
+	/* loading PNG files since the program started, in ms */
+	const PackedImage::Times &it = PackedImage::times;
+	const double perMs = SYSCLOCK_ARM11 / 1000.0;
+	rb_hash_aset(h, rb_str_new_cstr("png_images"), UINT2NUM(it.images));
+	rb_hash_aset(h, rb_str_new_cstr("png_read_ms"), rb_float_new(it.read / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_decode_ms"), rb_float_new(it.decode / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_upload_ms"), rb_float_new(it.upload / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_pack_ms"), rb_float_new(it.pack / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_memory_ms"), rb_float_new(it.memory / perMs));
+	/* MIDI music: milliseconds of the audio thread's core per second of music */
+	const AudioTimes &a = audioTimes;
+	rb_hash_aset(h, rb_str_new_cstr("midi_songs"), UINT2NUM(a.midiSongs));
+	rb_hash_aset(h, rb_str_new_cstr("midi_open_ms"), rb_float_new(a.midiOpen / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("midi_kb"), UINT2NUM((unsigned)(a.midiBytes / 1024)));
+	rb_hash_aset(h, rb_str_new_cstr("midi_ms_per_s"),
+	             rb_float_new(a.midiFrames ? a.midiPlay / perMs / (a.midiFrames / 32728.0) : 0));
 	unsigned lin, vram, count, dead;
 	gl3dsTextureStats(&lin, &vram, &count, &dead);
 	rb_hash_aset(h, rb_str_new_cstr("tex_linear_kb"), UINT2NUM(lin));
@@ -48,9 +71,36 @@ static VALUE textureSizes(VALUE)
 	return rb_str_new_cstr(gl3dsTextureSizes().c_str());
 }
 
+/* PortalXPProfile.play_midi(song, bank, seconds): makes the sound of a song on this thread and
+ * throws it away. Returns [ms to open, ms to play, KiB of samples, loudest value], or an error. */
+VALUE playMidi(VALUE, VALUE song, VALUE bank, VALUE seconds)
+{
+	std::vector<char> data;
+	if (FILE *f = fopen(StringValueCStr(song), "rb")) {
+		char buf[1024];
+		for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
+		fclose(f);
+	}
+	const long frames = NUM2LONG(seconds) * 32728;
+	const double perMs = SYSCLOCK_ARM11 / 1000.0;
+	std::string error;
+	u64 t = svcGetSystemTick();
+	std::unique_ptr<MidiSong> s(MidiSong::open(data.data(), data.size(), {StringValueCStr(bank)}, 32728, error));
+	if (!s) return rb_str_new_cstr(error.c_str());
+	const double open = (svcGetSystemTick() - t) / perMs;
+	int16_t out[512 * 2];
+	int peak = 0;
+	t = svcGetSystemTick();
+	for (long done = 0, n; done < frames && (n = s->read(out, 512)) > 0; done += n)
+		for (long i = 0; i < n * 2; ++i) peak = std::max(peak, std::abs((int)out[i]));
+	const double play = (svcGetSystemTick() - t) / perMs;
+	return rb_ary_new_from_args(4, rb_float_new(open), rb_float_new(play), UINT2NUM((unsigned)(s->sampleBytes / 1024)), INT2NUM(peak));
+}
+
 void portalxpProfileBindingInit()
 {
 	VALUE mod = rb_define_module("PortalXPProfile");
 	rb_define_module_function(mod, "texture_sizes", RUBY_METHOD_FUNC(textureSizes), 0);
+	rb_define_module_function(mod, "play_midi", RUBY_METHOD_FUNC(playMidi), 3);
 	_rb_define_module_function(mod, "read", portalxpProfileRead);
 }
