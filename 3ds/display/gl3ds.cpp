@@ -24,6 +24,7 @@
 //   records the serial of the last frame that used it; CPU access to a texture (upload, clear,
 //   ReadPixels) waits for the GPU only if that frame has not finished yet.
 // - Deletions are deferred until the GPU has finished every frame that may use the objects.
+#include "bitmap.h"
 #include "gl-fun.h"
 #include "gl3ds.h"
 #include "frameprofile.h"
@@ -352,8 +353,11 @@ Tex *texture(GLuint name) {
 // frames hold memory, waits for the GPU (which frees them) and tries again.
 bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
-	if (st.deadTextures.empty() && st.deadTargets.empty()) return false;
-	syncGpu();
+	if (!st.deadTextures.empty() || !st.deadTargets.empty()) {
+		syncGpu();
+		if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
+	}
+	Bitmap::freeCaches(); // images kept in linear memory for speed
 	return C3D_TexInit(out, pw, ph, GPU_RGBA8);
 }
 

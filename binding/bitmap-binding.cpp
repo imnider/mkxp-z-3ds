@@ -73,7 +73,28 @@ RB_METHOD_GUARD(bitmapInitialize) {
         char *filename;
         rb_get_args(argc, argv, "z", &filename RB_ARG_END);
         
+#ifdef __3DS__
+        // mkxp-z-3ds: large images may not fit until unused ones are gone. Free what can be loaded
+        // again, collect bitmaps the game dropped without dispose, and try once more.
+        bool retry = false;
+        GFX_GUARD_EXC(
+            try {
+                b = new Bitmap(filename);
+            } catch (const Exception &exc) {
+                if (exc.type != Exception::SDLError) throw;
+                retry = true;
+            } catch (const std::bad_alloc &) {
+                retry = true;
+            })
+        if (retry) {
+            fprintf(stderr, "loading %s failed: freeing memory and trying again\n", filename);
+            Bitmap::freeCaches();
+            rb_gc_start();
+            GFX_GUARD_EXC(b = new Bitmap(filename);)
+        }
+#else
         GFX_GUARD_EXC(b = new Bitmap(filename);)
+#endif
     } else {
         int width, height;
         rb_get_args(argc, argv, "ii", &width, &height RB_ARG_END);

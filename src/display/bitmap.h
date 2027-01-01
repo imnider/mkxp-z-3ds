@@ -249,6 +249,10 @@ public:
 	static int maxSize();
 
     void assumeRubyGC();
+#ifdef __3DS__
+    /* mkxp-z-3ds: drops image data kept only for speed */
+    static void freeCaches();
+#endif
 
 private:
 	void releaseResources();

@@ -20,6 +20,7 @@
  */
 
 #include <list>
+#include <map>
 #include "bitmap.h"
 
 #include <SDL.h>
@@ -165,6 +166,10 @@ static void gif_bitmap_modified(void *bitmap)
 }
 
 // --------------------
+
+#ifdef __3DS__
+static void forgetSharedMega(SDL_Surface *surface); /* shared large images, below */
+#endif
 
 struct BitmapPrivate
 {
@@ -454,9 +459,28 @@ struct BitmapPrivate
         glState.blend.pop();
     }
     
+    /* Call before changing megaSurface */
+    void ownMega()
+    {
+#ifdef __3DS__
+        if (!megaSurface) return;
+        if (megaSurface->refcount == 1) {
+            forgetSharedMega(megaSurface);
+            return;
+        }
+        SDL_Surface *copy = SDL_ConvertSurface(megaSurface, megaSurface->format, 0);
+        if (!copy)
+            throw Exception(Exception::SDLError, "Error copying bitmap: %s", SDL_GetError());
+        SDL_SetSurfaceBlendMode(copy, SDL_BLENDMODE_NONE);
+        SDL_FreeSurface(megaSurface);
+        megaSurface = copy;
+#endif
+    }
+
     void fillRect(const IntRect &rect,
                   const Vec4 &color)
     {
+        ownMega();
         if (megaSurface)
         {
             uint8_t r, g, b, a;
@@ -507,10 +531,13 @@ struct BitmapPrivate
 #ifdef __3DS__
 /* mkxp-z-3ds: the pixels of recently loaded images. Opening and decoding a file takes the 3DS from
  * 50 to 300 ms, and games free an image only to load it again a moment later (Essentials: the grass
- * and dust animation on every step). Least recently used out. Only the RGSS thread loads bitmaps. */
+ * and dust animation on every step). Least recently used out. Only the RGSS thread loads bitmaps.
+ * They live in linear memory, which has room to spare while the heap is nearly full on large maps;
+ * textures come first (RESERVE, and freeCaches when one does not fit). */
 struct ImageCache
 {
-    static const size_t MAX_BYTES = 8u << 20;
+    static const size_t MAX_BYTES = 10u << 20;
+    static const size_t RESERVE = 8u << 20;
     static const size_t MAX_IMAGE_BYTES = 2u << 20;
 
     struct Entry { std::string name; SDL_Surface *surface; };
@@ -531,28 +558,76 @@ struct ImageCache
         return nullptr;
     }
 
-    /* The caller keeps its reference and must not change the pixels */
+    /* Drops the image used longest ago. Not one that a bitmap is being made from right now: making
+     * its texture can call freeCaches. False if there is none to drop. */
+    bool evictOne()
+    {
+        for (auto it = entries.end(); it != entries.begin();) {
+            --it;
+            SDL_Surface *s = it->surface;
+            if (s->refcount > 1) continue;
+            bytes -= size(s);
+            linearFree(s->pixels);
+            SDL_FreeSurface(s); /* leaves pixels it did not allocate alone */
+            entries.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    /* Keeps a copy */
     void put(const std::string &name, SDL_Surface *surface)
     {
         if (size(surface) > MAX_IMAGE_BYTES) return;
-        ++surface->refcount;
-        entries.push_front({name, surface});
-        bytes += size(surface);
-        while (bytes > MAX_BYTES) {
-            bytes -= size(entries.back().surface);
-            SDL_FreeSurface(entries.back().surface);
-            entries.pop_back();
+        while (bytes + size(surface) > MAX_BYTES || linearSpaceFree() < RESERVE + size(surface))
+            if (!evictOne()) return;
+        void *pixels = linearAlloc(size(surface));
+        if (!pixels) return;
+        memcpy(pixels, surface->pixels, size(surface));
+        SDL_Surface *copy = SDL_CreateRGBSurfaceWithFormatFrom(pixels, surface->w, surface->h, 32,
+                                                               surface->pitch, surface->format->format);
+        if (!copy) {
+            linearFree(pixels);
+            return;
         }
+        entries.push_front({name, copy});
+        bytes += size(copy);
     }
 
     void clear()
     {
-        for (Entry &e : entries) SDL_FreeSurface(e.surface);
-        entries.clear();
-        bytes = 0;
+        while (evictOne()) {}
     }
 };
 static ImageCache imageCache;
+
+/* mkxp-z-3ds: images over the texture size stay in main memory (a 256x16064 tileset takes 16 MB), and
+ * games open the same one several times. Bitmaps of the same file share the surface while one of them
+ * is alive; ownMega() gives a bitmap its own copy before it changes. */
+static std::map<std::string, SDL_Surface *> sharedMegas;
+
+static SDL_Surface *findSharedMega(const std::string &name)
+{
+    auto it = sharedMegas.find(name);
+    if (it == sharedMegas.end()) return nullptr;
+    ++it->second->refcount;
+    return it->second;
+}
+
+static void forgetSharedMega(SDL_Surface *surface)
+{
+    for (auto it = sharedMegas.begin(); it != sharedMegas.end(); ++it)
+        if (it->second == surface) {
+            sharedMegas.erase(it);
+            return;
+        }
+}
+
+static void releaseMega(SDL_Surface *surface)
+{
+    if (surface->refcount == 1) forgetSharedMega(surface);
+    SDL_FreeSurface(surface);
+}
 #endif
 
 struct BitmapOpenHandler : FileSystem::OpenHandler
@@ -646,6 +721,10 @@ Bitmap::Bitmap(const char *filename)
     }
 
 #ifdef __3DS__
+    if (SDL_Surface *shared = findSharedMega(filenameStd)) {
+        initFromSurface(shared, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
+        return;
+    }
     if (SDL_Surface *cached = imageCache.get(filenameStd)) {
         initFromSurface(cached, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
         return;
@@ -782,10 +861,11 @@ Bitmap::Bitmap(const char *filename)
     SDL_Surface *imgSurf = handler.surface;
 
 #ifdef __3DS__
-    /* Larger images stay in main memory and the game draws on that surface: never share those */
     p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
     if (imgSurf->w <= glState.caps.maxTexSize && imgSurf->h <= glState.caps.maxTexSize)
         imageCache.put(filenameStd, imgSurf);
+    else
+        sharedMegas[filenameStd] = imgSurf;
 #endif
 
     initFromSurface(imgSurf, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
@@ -1874,6 +1954,7 @@ void Bitmap::stretchBlt(IntRect destRect,
     SDL_Surface *blitTemp = 0;
     bool touchesTaintedArea = mode != NORMAL || opacity < 255 || p->touchesTaintedArea(destRect);
     bool unpack_subimage = srcSurf && gl.unpack_subimage;
+    p->ownMega();
 
     const bool scaleIsOne = sourceRect.w == destRect.w && sourceRect.h == destRect.h;
     if (scaleIsOne) {
@@ -2283,6 +2364,7 @@ void Bitmap::gradientFillRect(const IntRect &rect,
     }
 
 
+    p->ownMega();
     if (p->megaSurface)
     {
         float progress = 0.0f;
@@ -2407,6 +2489,7 @@ void Bitmap::blur()
 
     // TODO: Is there some kind of blur radius that we need to handle for high-res mode?
 
+    p->ownMega();
     if(p->megaSurface)
     {
         int buffer = 5;
@@ -2644,6 +2727,7 @@ void Bitmap::clear()
         p->selfHires->clear();
     }
 
+    p->ownMega();
     if (p->megaSurface)
     {
         SDL_Rect fRect = rect();
@@ -2783,6 +2867,7 @@ void Bitmap::setPixel(int x, int y, const Color &color)
         (uint8_t) clamp<double>(color.alpha, 0, 255)
     };
     
+    p->ownMega();
     if (!p->megaSurface)
     {
         TEX::bind(p->gl.tex);
@@ -2848,6 +2933,7 @@ void Bitmap::replaceRaw(void *pixel_data, int size)
     if (size != w*h*4)
         throw Exception(Exception::MKXPError, "Replacement bitmap data is not large enough (given %i bytes, need %i)", size, requiredsize);
     
+    p->ownMega();
     if (p->megaSurface)
     {
         // This should always be true
@@ -2870,6 +2956,7 @@ void Bitmap::saveToFile(const char *filename)
 
 #ifdef __3DS__
     imageCache.clear();
+    sharedMegas.clear();
     shState->fileSystem().forgetListings();
 #endif
     
@@ -3970,6 +4057,7 @@ void Bitmap::kglInvert()
     }
 
     if (isMega()) {
+        p->ownMega();
         for (size_t i = 0; i < (size_t)p->megaSurface->w * (size_t)p->megaSurface->h; ++i) {
             for (size_t j = 0; j < 3; ++j) {
                 ((uint8_t *)p->megaSurface->pixels)[4 * i + j] = ~((uint8_t *)p->megaSurface->pixels)[4 * i + j];
@@ -4015,6 +4103,7 @@ void Bitmap::kglCompressAlpha()
     }
 
     if (isMega()) {
+        p->ownMega();
         for (size_t i = 0; i < (size_t)p->megaSurface->w * (size_t)p->megaSurface->h; ++i) {
             for (size_t j = 0; j < 3; ++j) {
                 ((uint8_t *)p->megaSurface->pixels)[4 * i + j] =
@@ -4081,6 +4170,7 @@ int Bitmap::kglShadowShaderH(int x1, int x2, int y, bool soft)
     double slope2 = (double)(x2 - x_center) / (double)(y - y_center);
 
     if (isMega()) {
+        p->ownMega();
         uint32_t *shadowbuffer = (uint32_t *)p->megaSurface->pixels;
 
         int y_start, y_end;
@@ -4199,6 +4289,7 @@ int Bitmap::kglShadowShaderV(int y1, int y2, int x, bool wall, bool soft)
     double slope2 = (double)(y2 - y_center) / (double)(x - x_center);
 
     if (isMega()) {
+        p->ownMega();
         uint32_t *shadowbuffer = (uint32_t *)p->megaSurface->pixels;
 
         int x_start, x_end;
@@ -4313,6 +4404,13 @@ int Bitmap::maxSize(){
     return glState.caps.maxTexSize;
 }
 
+#ifdef __3DS__
+void Bitmap::freeCaches()
+{
+    imageCache.clear();
+}
+#endif
+
 void Bitmap::assumeRubyGC()
 {
     p->assumingRubyGC = true;
@@ -4324,9 +4422,13 @@ void Bitmap::releaseResources()
         delete p->selfHires;
     }
 
+#ifndef __3DS__
     if (p->megaSurface)
         SDL_FreeSurface(p->megaSurface);
+#endif
 #ifdef __3DS__
+    if (p->megaSurface)
+        releaseMega(p->megaSurface);
     // mkxp-z-3ds: the CPU copy made by getPixel/setPixel (p->surface) is freed in addition to the
     // texture, not instead of it: upstream leaked the texture of every bitmap read with get_pixel
     // (2 MB of linear memory for a 640x480 snapshot on the 3DS).
