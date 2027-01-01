@@ -250,6 +250,12 @@ static const char *findExt(const char *filename) {
 }
 
 static void initReadOps(PHYSFS_File *handle, SDL_RWops &ops, bool freeOnClose) {
+#ifdef __3DS__
+  /* mkxp-z-3ds: PhysFS passes every read on to the system, and there each one is a request to another
+   * process and to the SD card. libpng reads 4 to 8 bytes at a time around its data, Vorbis jumps
+   * around the file. If there is no memory for the buffer, the file works without it. */
+  PHYSFS_setBuffer(handle, 64 * 1024);
+#endif
   ops.size = SDL_RWopsSize;
   ops.seek = SDL_RWopsSeek;
   ops.read = SDL_RWopsRead;
