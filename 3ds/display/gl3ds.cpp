@@ -1662,6 +1662,22 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 	*linearKb = lin / 1024, *vramKb = vram / 1024, *count = n, *deadKb = dead / 1024;
 }
 
+size_t gl3dsHeapFree() { return heapFree(); }
+
+void gl3dsUploadPacked(const PackedImage &image) {
+	texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image.width(), image.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	Tex *t = texture(st.boundTex[st.activeUnit]);
+	if (!t || !t->allocated) return;
+	PortalXPProfileScope prof_(RP_GLUPLOAD);
+	static u32 rows[PackedImage::STRIP * MAX_TEX]; // only the RGSS thread draws
+	for (int y = 0; y < image.height(); y += PackedImage::STRIP) {
+		const int n = std::min<int>(PackedImage::STRIP, image.height() - y);
+		for (int i = 0; i < n; i++) image.copyRow(0, y + i, image.width(), rows + (size_t)i * image.width());
+		uploadRect(*t, 0, y, image.width(), n, (const uint8_t *)rows, GL_RGBA);
+	}
+	C3D_TexFlush(&t->tex);
+}
+
 std::string gl3dsTextureSizes() {
 	struct Count { size_t bytes = 0; int all = 0, vram = 0; };
 	std::map<std::string, Count> counts;

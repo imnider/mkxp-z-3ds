@@ -42,9 +42,9 @@
 // libctru: size of the main thread's stack (the event loop needs little).
 extern "C" {
 u32 __stacksize__ = 256 * 1024;
-// Linear memory (textures, vertices, sound); the heap gets the rest, 76 MB on a New 3DS. libctru's
+// Linear memory (textures, vertices, sound); the heap gets the rest, 75 MB on a New 3DS. libctru's
 // default of 32 MB is not enough for an Essentials battle with the bag open.
-u32 __ctru_linear_heap_size = 44 * 1024 * 1024;
+u32 __ctru_linear_heap_size = 40 * 1024 * 1024;
 }
 
 namespace {

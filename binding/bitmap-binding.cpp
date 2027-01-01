@@ -90,7 +90,12 @@ RB_METHOD_GUARD(bitmapInitialize) {
             fprintf(stderr, "loading %s failed: freeing memory and trying again\n", filename);
             Bitmap::freeCaches();
             rb_gc_start();
-            GFX_GUARD_EXC(b = new Bitmap(filename);)
+            GFX_GUARD_EXC(
+                try {
+                    b = new Bitmap(filename);
+                } catch (const std::bad_alloc &) {
+                    throw Exception(Exception::MKXPError, "Out of memory loading image '%s'", filename);
+                })
         }
 #else
         GFX_GUARD_EXC(b = new Bitmap(filename);)

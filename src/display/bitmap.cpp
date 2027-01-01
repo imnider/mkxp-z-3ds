@@ -34,6 +34,7 @@
 #ifdef __3DS__
 #include "slowlog.h"
 #include "packedimage.h"
+#include "gl3ds.h"
 // mkxp-z-3ds: Hires mode only sets the screen resolution (rmxp3ds D15: the game screen is
 // rendered at 3DS height); bitmaps get no high-res twins.
 #define MKXPZ_HIRES_BITMAPS false
@@ -546,81 +547,70 @@ struct BitmapPrivate
 };
 
 #ifdef __3DS__
-/* mkxp-z-3ds: the pixels of recently loaded images. Opening and decoding a file takes the 3DS from
- * 50 to 300 ms, and games free an image only to load it again a moment later (Essentials: the grass
- * and dust animation on every step). Least recently used out. Only the RGSS thread loads bitmaps.
- * They live in linear memory, which has room to spare while the heap is nearly full on large maps;
- * textures come first (RESERVE, and freeCaches when one does not fit). */
-struct ImageCache
+/* mkxp-z-3ds: image files are kept packed (packedimage.h), by file name. Bitmaps over the texture size
+ * (tilesets) share theirs while one of them is alive. Recently loaded smaller ones are kept too:
+ * opening and decoding a file takes the 3DS from 50 to 300 ms, and games free an image only to load it
+ * again a moment later (Essentials: the grass and dust animation on every step). Least recently used
+ * out. Only the RGSS thread loads bitmaps. */
+struct ImageStore
 {
-    static const size_t MAX_BYTES = 10u << 20;
-    static const size_t RESERVE = 8u << 20;
-    static const size_t MAX_IMAGE_BYTES = 2u << 20;
+    typedef std::shared_ptr<const PackedImage> Image;
+    static const size_t MAX_BYTES = 4u << 20;
+    static const size_t MAX_IMAGE_BYTES = 1u << 20;
+    static const size_t HEAP_RESERVE = 10u << 20;
 
-    struct Entry { std::string name; SDL_Surface *surface; };
-    std::list<Entry> entries; // most recent first
+    std::map<std::string, std::weak_ptr<const PackedImage>> known;
+    std::list<Image> recent; // most recent first
     size_t bytes = 0;
 
-    static size_t size(SDL_Surface *s) { return (size_t)s->pitch * s->h; }
-
-    /* A new reference (SDL_FreeSurface releases it), or null */
-    SDL_Surface *get(const std::string &name)
+    Image get(const std::string &name)
     {
-        for (auto it = entries.begin(); it != entries.end(); ++it)
-            if (it->name == name) {
-                entries.splice(entries.begin(), entries, it);
-                ++it->surface->refcount;
-                return it->surface;
-            }
-        return nullptr;
-    }
-
-    /* Drops the image used longest ago. Not one that a bitmap is being made from right now: making
-     * its texture can call freeCaches. False if there is none to drop. */
-    bool evictOne()
-    {
-        for (auto it = entries.end(); it != entries.begin();) {
-            --it;
-            SDL_Surface *s = it->surface;
-            if (s->refcount > 1) continue;
-            bytes -= size(s);
-            linearFree(s->pixels);
-            SDL_FreeSurface(s); /* leaves pixels it did not allocate alone */
-            entries.erase(it);
-            return true;
+        auto it = known.find(name);
+        if (it == known.end()) return nullptr;
+        Image image = it->second.lock();
+        if (!image) {
+            known.erase(it);
+            return nullptr;
         }
-        return false;
+        auto used = std::find(recent.begin(), recent.end(), image);
+        if (used != recent.end()) recent.splice(recent.begin(), recent, used);
+        return image;
     }
 
-    /* Keeps a copy */
-    void put(const std::string &name, SDL_Surface *surface)
+    void put(const std::string &name, const Image &image)
     {
-        if (size(surface) > MAX_IMAGE_BYTES) return;
-        while (bytes + size(surface) > MAX_BYTES || linearSpaceFree() < RESERVE + size(surface))
-            if (!evictOne()) return;
-        void *pixels = linearAlloc(size(surface));
-        if (!pixels) return;
-        memcpy(pixels, surface->pixels, size(surface));
-        SDL_Surface *copy = SDL_CreateRGBSurfaceWithFormatFrom(pixels, surface->w, surface->h, 32,
-                                                               surface->pitch, surface->format->format);
-        if (!copy) {
-            linearFree(pixels);
-            return;
-        }
-        entries.push_front({name, copy});
-        bytes += size(copy);
+        if (known.size() >= 256)
+            for (auto it = known.begin(); it != known.end();)
+                if (it->second.expired()) it = known.erase(it);
+                else ++it;
+        known[name] = image;
+        const size_t size = image->bytes();
+        if (isLarge(*image) || size > MAX_IMAGE_BYTES) return;
+        while (!recent.empty() && (bytes + size > MAX_BYTES || gl3dsHeapFree() < HEAP_RESERVE)) dropLast();
+        if (gl3dsHeapFree() < HEAP_RESERVE) return;
+        recent.push_front(image);
+        bytes += size;
     }
 
-    void clear()
+    static bool isLarge(const PackedImage &image)
     {
-        while (evictOne()) {}
+        return image.width() > glState.caps.maxTexSize || image.height() > glState.caps.maxTexSize;
+    }
+
+    void dropLast()
+    {
+        bytes -= recent.back()->bytes();
+        recent.pop_back();
+    }
+
+    /* Frees what is kept only for speed */
+    void clearRecent()
+    {
+        recent.clear();
+        bytes = 0;
     }
 };
-static ImageCache imageCache;
-
-/* mkxp-z-3ds: images over the texture size (tilesets) stay in main memory, packed. Games open the
- * same one several times: bitmaps of the same file share it while one of them is alive. */
-static std::map<std::string, std::weak_ptr<const PackedImage>> packedImages;
+static ImageStore imageStore;
 #endif
 
 struct BitmapOpenHandler : FileSystem::OpenHandler
@@ -645,7 +635,7 @@ struct BitmapOpenHandler : FileSystem::OpenHandler
     bool tryRead(SDL_RWops &ops, const char *ext)
     {
 #ifdef __3DS__
-        packed = PackedImage::load(ops, glState.caps.maxTexSize, error);
+        packed = PackedImage::load(ops, error);
         if (packed || !error.empty()) {
             SDL_RWclose(&ops);
             return true;
@@ -724,16 +714,8 @@ Bitmap::Bitmap(const char *filename)
     }
 
 #ifdef __3DS__
-    auto known = packedImages.find(filenameStd);
-    if (known != packedImages.end()) {
-        if (auto image = known->second.lock()) {
-            initFromPacked(image, hiresBitmap);
-            return;
-        }
-        packedImages.erase(known);
-    }
-    if (SDL_Surface *cached = imageCache.get(filenameStd)) {
-        initFromSurface(cached, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
+    if (auto image = imageStore.get(filenameStd)) {
+        initFromPacked(image, hiresBitmap);
         return;
     }
 #endif
@@ -748,7 +730,7 @@ Bitmap::Bitmap(const char *filename)
         }
 #ifdef __3DS__
         else if (handler.packed) {
-            packedImages[filenameStd] = handler.packed;
+            imageStore.put(filenameStd, handler.packed);
             initFromPacked(handler.packed, hiresBitmap);
             return;
         }
@@ -875,9 +857,18 @@ Bitmap::Bitmap(const char *filename)
     SDL_Surface *imgSurf = handler.surface;
 
 #ifdef __3DS__
+    /* other formats are decoded whole and packed then */
     p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
-    if (imgSurf->w <= glState.caps.maxTexSize && imgSurf->h <= glState.caps.maxTexSize)
-        imageCache.put(filenameStd, imgSurf);
+    if (imgSurf && imgSurf->pitch == imgSurf->w * 4) {
+        std::unique_ptr<SDL_Surface, void (*)(SDL_Surface *)> whole(imgSurf, SDL_FreeSurface);
+        ImageStore::Image image = PackedImage::fromPixels((const uint32_t *)imgSurf->pixels, imgSurf->w, imgSurf->h);
+        whole.reset();
+        imageStore.put(filenameStd, image);
+        initFromPacked(image, hiresBitmap);
+        return;
+    }
+    if (!imgSurf)
+        throw Exception(Exception::SDLError, "Error loading image '%s': %s", filename, SDL_GetError());
 #endif
 
     initFromSurface(imgSurf, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
@@ -1153,6 +1144,29 @@ Bitmap::~Bitmap()
 #ifdef __3DS__
 void Bitmap::initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hiresBitmap)
 {
+    if (!ImageStore::isLarge(*image) && !(hiresBitmap && hiresBitmap->isMega()))
+    {
+        TEXFBO tex;
+        try
+        {
+            tex = shState->texPool().request(image->width(), image->height());
+        }
+        catch (const Exception &e)
+        {
+            delete hiresBitmap;
+            throw e;
+        }
+        p = new BitmapPrivate(this);
+        p->selfHires = hiresBitmap;
+        p->gl = tex;
+        if (p->selfHires != nullptr)
+            p->gl.selfHires = &p->selfHires->getGLTypes();
+        TEX::bind(p->gl.tex);
+        gl3dsUploadPacked(*image);
+        p->addTaintedArea(rect());
+        return;
+    }
+
     p = new BitmapPrivate(this);
     p->selfHires = hiresBitmap;
     p->packed = std::move(image);
@@ -2894,7 +2908,24 @@ Color Bitmap::getPixel(int x, int y) const
         surf = p->surface;
     else
     {
+#ifdef __3DS__
+        /* No block for a copy of the whole bitmap: read only this pixel */
+        try
+        {
+            createSurface();
+        }
+        catch (const Exception &)
+        {
+            uint8_t rgba[4] = {};
+            p->bindFBO();
+            glState.viewport.pushSet(IntRect(0, 0, width(), height()));
+            gl.ReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glState.viewport.pop();
+            return Color(rgba[0], rgba[1], rgba[2], rgba[3]);
+        }
+#else
         createSurface();
+#endif
         surf = p->surface;
     }
     
@@ -3034,8 +3065,8 @@ void Bitmap::saveToFile(const char *filename)
     guardDisposed();
 
 #ifdef __3DS__
-    imageCache.clear();
-    packedImages.clear();
+    imageStore.clearRecent();
+    imageStore.known.clear();
     p->ownMega();
     shState->fileSystem().forgetListings();
 #endif
@@ -4490,7 +4521,7 @@ int Bitmap::maxSize(){
 #ifdef __3DS__
 void Bitmap::freeCaches()
 {
-    imageCache.clear();
+    imageStore.clearRecent();
 }
 #endif
 

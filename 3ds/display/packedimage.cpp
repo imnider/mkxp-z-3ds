@@ -57,15 +57,14 @@ PackedImage::Strip PackedImage::pack(const uint32_t *pixels, size_t count) {
 	return s;
 }
 
-std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, int maxSize, std::string &error) {
+std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &error) {
 	// signature, IHDR length and type, width, height, depth, color type, compression, filter, interlace
 	uint8_t head[29];
 	const bool whole = SDL_RWread(&ops, head, 1, sizeof head) == sizeof head;
 	SDL_RWseek(&ops, 0, RW_SEEK_SET);
 	if (!whole || png_sig_cmp(head, 0, 8) || memcmp(head + 12, "IHDR", 4)) return nullptr;
 	const uint32_t width = bigEndian(head + 16), height = bigEndian(head + 20);
-	if ((width <= (uint32_t)maxSize && height <= (uint32_t)maxSize) || head[28] != 0) return nullptr;
-	if (!width || !height || width > 32768 || height > 1u << 20) return nullptr;
+	if (head[28] != 0 || !width || !height || width > 32768 || height > 1u << 20) return nullptr;
 
 	// everything with a destructor lives outside the part that libpng can jump out of
 	auto image = std::make_shared<PackedImage>();

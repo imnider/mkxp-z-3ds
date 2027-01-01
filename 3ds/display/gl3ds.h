@@ -23,6 +23,13 @@ bool gl3dsShutdown();
 // Texture memory known to gl3ds, for the frame profile (KiB, count).
 void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, unsigned *deadKb);
 
+// Fills the bound texture with an image, a few rows at a time.
+class PackedImage;
+void gl3dsUploadPacked(const PackedImage &image);
+
+// What the heap can still give, in bytes (in pieces).
+size_t gl3dsHeapFree();
+
 // Textures by size in memory, for diagnosis: "1024x1024 2, 512x512 9 (VRAM 1), ...", largest first.
 std::string gl3dsTextureSizes();
 
