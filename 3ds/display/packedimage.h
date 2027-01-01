@@ -53,6 +53,8 @@ public:
 	// see complete().
 	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, std::string &error, Sink *sink = nullptr);
 	bool complete() const { return h == 0 || !strips.empty(); }
+	// Whether rows are missing (allowGaps): not to be used again, there may be memory next time.
+	bool hasGaps() const { return gaps > 0; }
 
 	// Packs pixels that are already in memory. Throws std::bad_alloc. heapOnly: never in linear memory.
 	static std::shared_ptr<PackedImage> fromPixels(const uint32_t *pixels, int width, int height, bool heapOnly = false);
@@ -102,6 +104,7 @@ private:
 	static Strip pack(const uint32_t *pixels, size_t count, bool heapOnly);
 
 	int w = 0, h = 0;
+	int gaps = 0;
 	Block whole; // see moveToLinear
 	std::vector<Strip> strips;
 };

@@ -238,6 +238,7 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 	}
 	if (!fast) png_destroy_read_struct(&png, &info, nullptr);
 	times.images++;
+	image->gaps = gaps;
 	if (gaps) fprintf(stderr, "out of memory: %d of %d strips of an image left out\n", gaps, (int)image->strips.size());
 	if (full) {
 		error = "Out of memory";

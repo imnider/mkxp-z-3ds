@@ -973,7 +973,7 @@ Bitmap::Bitmap(const char *filename)
         }
 #ifdef __3DS__
         else if (handler.packed) {
-            if (handler.packed->complete())
+            if (handler.packed->complete() && !handler.packed->hasGaps())
             {
                 PackedImage::Timer timer(PackedImage::times.keep);
                 imageStore.put(filenameStd, handler.packed);
