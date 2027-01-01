@@ -45,6 +45,7 @@ RB_METHOD(portalxpProfileRead) {
 	const PackedImage::Times &it = PackedImage::times;
 	const double perMs = SYSCLOCK_ARM11 / 1000.0;
 	rb_hash_aset(h, rb_str_new_cstr("png_images"), UINT2NUM(it.images));
+	rb_hash_aset(h, rb_str_new_cstr("files_cached"), UINT2NUM(it.cached));
 	rb_hash_aset(h, rb_str_new_cstr("png_read_ms"), rb_float_new(it.read / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_decode_ms"), rb_float_new(it.decode / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_open_ms"), rb_float_new(it.open / perMs));

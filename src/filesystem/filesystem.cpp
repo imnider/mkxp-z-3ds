@@ -39,7 +39,9 @@
 
 #ifdef __3DS__
 #include <3ds.h>
+#include "filecache.h"
 #include "packedimage.h"
+#include <sys/stat.h>
 #endif
 #include <algorithm>
 #include <stack>
@@ -277,6 +279,47 @@ static void initReadOps(PHYSFS_File *handle, SDL_RWops &ops, bool freeOnClose) {
   ops.hidden.unknown.data1 = handle;
 }
 
+#ifdef __3DS__
+/* mkxp-z-3ds: a whole file in memory, shared with the file cache that may still be writing it */
+struct MemoryFile {
+  FileCache::Bytes bytes;
+  size_t at;
+};
+static MemoryFile *memoryFile(SDL_RWops *ops) { return static_cast<MemoryFile *>(ops->hidden.unknown.data1); }
+static Sint64 memorySize(SDL_RWops *ops) { return (Sint64)memoryFile(ops)->bytes->size(); }
+static Sint64 memorySeek(SDL_RWops *ops, Sint64 offset, int whence) {
+  MemoryFile *m = memoryFile(ops);
+  const Sint64 size = (Sint64)m->bytes->size();
+  const Sint64 to = offset + (whence == RW_SEEK_CUR ? (Sint64)m->at : whence == RW_SEEK_END ? size : 0);
+  if (to < 0 || to > size) return -1;
+  m->at = (size_t)to;
+  return to;
+}
+static size_t memoryRead(SDL_RWops *ops, void *to, size_t size, size_t count) {
+  MemoryFile *m = memoryFile(ops);
+  if (!size) return 0;
+  const size_t n = std::min(count, (m->bytes->size() - m->at) / size);
+  memcpy(to, m->bytes->data() + m->at, n * size);
+  m->at += n * size;
+  return n;
+}
+static size_t memoryWrite(SDL_RWops *, const void *, size_t, size_t) { return 0; }
+static int memoryClose(SDL_RWops *ops) {
+  delete memoryFile(ops);
+  ops->hidden.unknown.data1 = 0;
+  return 0;
+}
+static void initMemoryOps(const FileCache::Bytes &bytes, SDL_RWops &ops) {
+  ops.size = memorySize;
+  ops.seek = memorySeek;
+  ops.read = memoryRead;
+  ops.write = memoryWrite;
+  ops.close = memoryClose;
+  ops.type = SDL_RWOPS_PHYSFS;
+  ops.hidden.unknown.data1 = new MemoryFile{bytes, 0};
+}
+#endif
+
 static void strTolower(std::string &str) {
   for (size_t i = 0; i < str.size(); ++i)
     str[i] = tolower(str[i]);
@@ -302,6 +345,15 @@ struct FileSystemPrivate {
    * lower case directory -> file names, sorted without case. */
   BoostHash<std::string, std::vector<std::string>> listings;
   SDL_mutex *listingsLock = SDL_CreateMutex(); /* audio opens files on other threads */
+
+  /* Copies of small files, see filecache.h. Only for a game that is nothing but a folder: an archive
+   * or a second folder could hold another file of the same name. */
+  FileCache cache;
+  SDL_mutex *cacheLock = SDL_CreateMutex();
+  Thread cacheWriter = nullptr;
+  volatile bool cacheQuit = false;
+  volatile u64 lastOpen = 0;
+  int mounts = 0;
   Thread lister = nullptr; /* lists the asset folders while the game starts */
   volatile bool listerQuit = false;
 #endif
@@ -350,6 +402,13 @@ FileSystem::~FileSystem() {
     threadJoin(p->lister, U64_MAX);
     threadFree(p->lister);
   }
+  if (p->cacheWriter) {
+    p->cacheQuit = true;
+    threadJoin(p->cacheWriter, U64_MAX);
+    threadFree(p->cacheWriter);
+    /* what was still waiting, but closing must not take long */
+    for (const u64 start = osGetTime(); osGetTime() - start < 1000 && p->cache.step();) {}
+  }
 #endif
   delete p;
 
@@ -358,6 +417,9 @@ FileSystem::~FileSystem() {
 }
 
 void FileSystem::addPath(const char *path, const char *mountpoint, bool reload) {
+#ifdef __3DS__
+  p->mounts++;
+#endif
   /* Try the normal mount first */
     int state = PHYSFS_mount(path, mountpoint, 1);
   if (!state) {
@@ -575,6 +637,10 @@ struct OpenReadEnumData {
    * (used with path cache) */
   BoostHash<std::string, std::string> *pathTrans;
 
+#ifdef __3DS__
+  FileSystemPrivate *p = nullptr;
+#endif
+
   /* Number of files we've attempted to read and parse */
   size_t matchCount;
   bool stopSearching;
@@ -590,6 +656,10 @@ struct OpenReadEnumData {
         pathTrans(pathTrans), matchCount(0), stopSearching(false),
         physfsError(0) {}
 };
+
+#ifdef __3DS__
+static FileCache::Bytes readSmall(FileSystemPrivate *p, const char *path, PHYSFS_File *&file);
+#endif
 
 static PHYSFS_EnumerateCallbackResult
 openReadEnumCB(void *d, const char *dirpath, const char *filename) {
@@ -624,11 +694,19 @@ openReadEnumCB(void *d, const char *dirpath, const char *filename) {
     fullPath = (*data.pathTrans)[fullPath].c_str();
 
 #ifdef __3DS__
+  PHYSFS_File *phys = nullptr;
+  if (FileCache::Bytes bytes = readSmall(data.p, fullPath, phys)) {
+    initMemoryOps(bytes, data.ops);
+    if (data.handler.tryRead(data.ops, findExt(filename)))
+      data.stopSearching = true;
+    ++data.matchCount;
+    return PHYSFS_ENUM_OK;
+  }
   const uint64_t openStart = svcGetSystemTick();
-#endif
-  PHYSFS_File *phys = PHYSFS_openRead(fullPath);
-#ifdef __3DS__
+  if (!phys) phys = PHYSFS_openRead(fullPath);
   PackedImage::times.open += svcGetSystemTick() - openStart;
+#else
+  PHYSFS_File *phys = PHYSFS_openRead(fullPath);
 #endif
 
   if (!phys) {
@@ -657,6 +735,69 @@ static PHYSFS_EnumerateCallbackResult listingCB(void *d, const char *, const cha
   return PHYSFS_ENUM_OK;
 }
 
+static bool isAsset(const std::string &lower) {
+  return lower.compare(0, 9, "graphics/") == 0 || lower.compare(0, 6, "audio/") == 0;
+}
+
+/* Lists a folder. Asked directly, the system also tells the sizes, which the file cache needs, and which
+ * names are folders. */
+static void listFolder(FileSystemPrivate *p, const std::string &dir, std::vector<std::string> &names,
+                       std::vector<std::string> *folders = nullptr) {
+  std::string key = dir + "/";
+  strTolower(key);
+  char here[512];
+  if (p->mounts == 1 && isAsset(key) && getcwd(here, sizeof here) && strncmp(here, "sdmc:/", 6) == 0) {
+    const std::string path = std::string(here + 5) + (here[strlen(here) - 1] == '/' ? "" : "/") + dir;
+    u16 wide[512];
+    const ssize_t n = utf8_to_utf16(wide, (const u8 *)path.c_str(), 511);
+    FS_Archive card;
+    if (n > 0 && n < 511 && R_SUCCEEDED(FSUSER_OpenArchive(&card, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
+      wide[n] = 0;
+      Handle handle;
+      const bool opened = R_SUCCEEDED(FSUSER_OpenDirectory(&handle, card, fsMakePath(PATH_UTF16, wide)));
+      if (opened) {
+        std::vector<FS_DirectoryEntry> part(16);
+        u32 got = 0;
+        bool whole = true;
+        for (;;) {
+          whole = R_SUCCEEDED(FSDIR_Read(handle, &got, part.size(), part.data()));
+          if (!whole || !got) break;
+          SDL_LockMutex(p->cacheLock);
+          for (u32 i = 0; i < got; i++) {
+            char name[1024];
+            const ssize_t size = utf16_to_utf8((u8 *)name, part[i].name, sizeof name - 1);
+            if (size <= 0 || size >= (ssize_t)sizeof name) continue;
+            name[size] = 0;
+            names.push_back(name);
+            if (part[i].attributes & FS_ATTRIBUTE_DIRECTORY) {
+              if (folders) folders->push_back(name);
+              continue;
+            }
+            std::string file = key + name;
+            strTolower(file);
+            p->cache.seen(file, part[i].fileSize);
+          }
+          SDL_UnlockMutex(p->cacheLock);
+        }
+        FSDIR_Close(handle);
+        if (!whole) names.clear();
+        FSUSER_CloseArchive(card);
+        if (whole) return;
+      } else {
+        FSUSER_CloseArchive(card);
+      }
+    }
+  }
+  PHYSFS_enumerate(dir.c_str(), listingCB, &names);
+  if (!folders) return;
+  for (const std::string &name : names) {
+    PHYSFS_Stat stat;
+    if (name.find('.') == std::string::npos && PHYSFS_stat((dir + "/" + name).c_str(), &stat) &&
+        stat.filetype == PHYSFS_FILETYPE_DIRECTORY)
+      folders->push_back(name);
+  }
+}
+
 static bool lessNoCase(const std::string &a, const std::string &b) {
   return strcasecmp(a.c_str(), b.c_str()) < 0;
 }
@@ -676,7 +817,7 @@ static std::vector<std::string> findInListing(FileSystemPrivate *p, const char *
     std::vector<std::string> &list = p->listings[key];
     if (fresh) {
       list.clear();
-      PHYSFS_enumerate(dir, listingCB, &list);
+      listFolder(p, dir, list);
       std::sort(list.begin(), list.end(), lessNoCase);
     }
     for (auto it = std::lower_bound(list.begin(), list.end(), name, lessNoCase);
@@ -722,7 +863,7 @@ FileSystem::Existence FileSystem::assetExists(const char *filename) {
   bool fresh = !p->listings.contains(key);
   std::vector<std::string> &list = p->listings[key];
   if (fresh) {
-    PHYSFS_enumerate(dir.c_str(), listingCB, &list);
+    listFolder(p, dir, list);
     std::sort(list.begin(), list.end(), lessNoCase);
   }
   bool present = std::binary_search(list.begin(), list.end(), name, lessNoCase);
@@ -733,8 +874,8 @@ FileSystem::Existence FileSystem::assetExists(const char *filename) {
 
 /* Large folders take up to half a second to list: do it before the game asks for a file in them */
 static void listFolders(FileSystemPrivate *p, const std::string &dir) {
-  std::vector<std::string> names;
-  PHYSFS_enumerate(dir.c_str(), listingCB, &names);
+  std::vector<std::string> names, folders;
+  listFolder(p, dir, names, &folders);
   std::sort(names.begin(), names.end(), lessNoCase);
   std::string key = dir;
   strTolower(key);
@@ -742,13 +883,9 @@ static void listFolders(FileSystemPrivate *p, const std::string &dir) {
   if (!p->listings.contains(key)) p->listings[key] = names;
   SDL_UnlockMutex(p->listingsLock);
 
-  for (const std::string &name : names) {
+  for (const std::string &name : folders) {
     if (p->listerQuit) return;
-    if (name.find('.') != std::string::npos) continue;
-    const std::string path = dir + "/" + name;
-    PHYSFS_Stat stat;
-    if (PHYSFS_stat(path.c_str(), &stat) && stat.filetype == PHYSFS_FILETYPE_DIRECTORY)
-      listFolders(p, path);
+    listFolders(p, dir + "/" + name);
   }
 }
 
@@ -758,7 +895,91 @@ static void listerFun(void *arg) {
   listFolders(p, "Audio");
 }
 
+/* Writes what the game read for the first time, while it reads nothing else: both wait for the same card */
+static void cacheWriterFun(void *arg) {
+  FileSystemPrivate *p = static_cast<FileSystemPrivate *>(arg);
+  const u64 QUIET_MS = 400;
+  while (!p->cacheQuit) {
+    if (osGetTime() - p->lastOpen < QUIET_MS) {
+      svcSleepThread(50 * 1000000ll);
+      continue;
+    }
+    SDL_LockMutex(p->cacheLock);
+    bool more = false;
+    try {
+      more = p->cache.step();
+    } catch (const std::bad_alloc &) {
+      /* again later */
+    }
+    SDL_UnlockMutex(p->cacheLock);
+    svcSleepThread((more ? 5 : 100) * 1000000ll);
+  }
+}
+
+/* The cache of the game in the current folder: sdmc:/portal-xp/cache/<game folder> */
+static void openCache(FileSystemPrivate *p) {
+  char here[512];
+  if (p->mounts != 1 || !getcwd(here, sizeof here)) return;
+  std::string game = here;
+  while (!game.empty() && game.back() == '/') game.pop_back();
+  game = game.substr(game.rfind('/') + 1);
+  mkdir("sdmc:/portal-xp/cache", 0777);
+  if (game.empty() || !p->cache.open("sdmc:/portal-xp/cache/" + game)) return;
+  p->cacheWriter = threadCreate(cacheWriterFun, p, 16 * 1024, 0x3E, 2, false);
+  if (!p->cacheWriter) p->cache.close();
+}
+
+/* A small file whole in memory, from the cache or, the first time, from the game's folder. Otherwise
+ * null, and file if it was opened. */
+static FileCache::Bytes readSmall(FileSystemPrivate *p, const char *path, PHYSFS_File *&file) {
+  p->lastOpen = osGetTime();
+  std::string key = path;
+  strTolower(key);
+  if (!p->cacheWriter || p->mounts != 1 || !isAsset(key)) return nullptr;
+  FileCache::Bytes bytes;
+  {
+    PackedImage::Timer timer(PackedImage::times.read);
+    SDL_LockMutex(p->cacheLock);
+    bytes = p->cache.get(key);
+    SDL_UnlockMutex(p->cacheLock);
+  }
+  if (bytes) {
+    PackedImage::times.cached++;
+    return bytes;
+  }
+  {
+    PackedImage::Timer timer(PackedImage::times.open);
+    file = PHYSFS_openRead(path);
+  }
+  if (!file) return nullptr;
+  const PHYSFS_sint64 size = PHYSFS_fileLength(file);
+  if (size > 0 && size <= (PHYSFS_sint64)FileCache::MAX_FILE) {
+    PackedImage::Timer timer(PackedImage::times.read);
+    try {
+      bytes = std::make_shared<std::vector<uint8_t>>((size_t)size);
+      if (PHYSFS_readBytes(file, bytes->data(), size) != size) bytes = nullptr;
+    } catch (const std::bad_alloc &) {
+      bytes = nullptr;
+    }
+  }
+  if (bytes) {
+    PHYSFS_close(file);
+    file = nullptr;
+    SDL_LockMutex(p->cacheLock);
+    try {
+      p->cache.add(key, bytes);
+    } catch (const std::bad_alloc &) {
+    }
+    SDL_UnlockMutex(p->cacheLock);
+  } else {
+    PHYSFS_seek(file, 0);
+  }
+  p->lastOpen = osGetTime();
+  return bytes;
+}
+
 void FileSystem::listAssetsInBackground() {
+  openCache(p); /* first: listing tells it which copies are still right */
   /* Only on the free core of a New 3DS */
   if (!p->lister)
     p->lister = threadCreate(listerFun, p, 64 * 1024, 0x3E, 2, false);
@@ -772,6 +993,11 @@ void FileSystem::forgetListing(const char *filename) {
   SDL_LockMutex(p->listingsLock);
   p->listings.remove(key);
   SDL_UnlockMutex(p->listingsLock);
+  key = normalize(filename, false, false);
+  strTolower(key);
+  SDL_LockMutex(p->cacheLock);
+  p->cache.forget(key);
+  SDL_UnlockMutex(p->cacheLock);
 }
 #endif
 
@@ -804,6 +1030,9 @@ void FileSystem::openRead(OpenHandler &handler, const char *filename) {
   }
   OpenReadEnumData data(handler, file, len + buffer - delim - !root,
                         p->havePathCache ? &p->pathCache : 0);
+#ifdef __3DS__
+  data.p = p;
+#endif
 
   if (p->havePathCache) {
     /* Get the list of files contained in this directory

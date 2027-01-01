@@ -37,7 +37,7 @@ public:
 	// PNG header. texture: getting one. keep: adding the image to those kept.
 	struct Times {
 		uint64_t open = 0, close = 0, begin = 0, texture = 0, read = 0, decode = 0, upload = 0, pack = 0, memory = 0, keep = 0;
-		uint32_t images = 0;
+		uint32_t images = 0, cached = 0; // cached: any file, see filecache.h
 	};
 	// Adds the time of a block to one of them
 	struct Timer {
