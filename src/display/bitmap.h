@@ -28,6 +28,11 @@
 
 #include "sigslot/signal.hpp"
 
+#ifdef __3DS__
+#include <memory>
+class PackedImage;
+#endif
+
 class Font;
 class ShaderBase;
 struct TEXFBO;
@@ -113,6 +118,11 @@ public:
 	~Bitmap();
 
 	void initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega = false);
+#ifdef __3DS__
+	/* mkxp-z-3ds: see packedimage.h */
+	void initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hiresBitmap);
+	std::shared_ptr<const PackedImage> packedImage() const; /* null if this bitmap has none */
+#endif
 
 	Bitmap *spawnChild();
 	ChildPublic *getChildInfo();

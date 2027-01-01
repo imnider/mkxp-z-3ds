@@ -33,6 +33,7 @@
 
 #ifdef __3DS__
 #include "slowlog.h"
+#include "packedimage.h"
 // mkxp-z-3ds: Hires mode only sets the screen resolution (rmxp3ds D15: the game screen is
 // rendered at 3DS height); bitmaps get no high-res twins.
 #define MKXPZ_HIRES_BITMAPS false
@@ -72,7 +73,7 @@ extern "C" {
 
 #define GUARD_MEGA \
 { \
-if (p->megaSurface) \
+if (p->isMega()) \
 throw Exception(Exception::MKXPError, \
 "Operation not supported for mega surfaces"); \
 }
@@ -167,10 +168,6 @@ static void gif_bitmap_modified(void *bitmap)
 
 // --------------------
 
-#ifdef __3DS__
-static void forgetSharedMega(SDL_Surface *surface); /* shared large images, below */
-#endif
-
 struct BitmapPrivate
 {
     Bitmap *self;
@@ -243,6 +240,10 @@ struct BitmapPrivate
      * kept in RAM and will throw an error if they're used in
      * any context other than as Tilesets */
     SDL_Surface *megaSurface;
+#ifdef __3DS__
+    /* mkxp-z-3ds: instead of megaSurface, until something changes the bitmap (ownMega) */
+    std::shared_ptr<const PackedImage> packed;
+#endif
     
     /* A cached version of the bitmap in client memory, for
      * getPixel calls. Is invalidated any time the bitmap
@@ -459,23 +460,37 @@ struct BitmapPrivate
         glState.blend.pop();
     }
     
-    /* Call before changing megaSurface */
+    bool isMega() const
+    {
+#ifdef __3DS__
+        if (packed) return true;
+#endif
+        return megaSurface;
+    }
+
+    /* Call before changing megaSurface, or for code that needs it: unpacks a packed image */
     void ownMega()
     {
 #ifdef __3DS__
-        if (!megaSurface) return;
-        if (megaSurface->refcount == 1) {
-            forgetSharedMega(megaSurface);
-            return;
-        }
-        SDL_Surface *copy = SDL_ConvertSurface(megaSurface, megaSurface->format, 0);
-        if (!copy)
-            throw Exception(Exception::SDLError, "Error copying bitmap: %s", SDL_GetError());
-        SDL_SetSurfaceBlendMode(copy, SDL_BLENDMODE_NONE);
-        SDL_FreeSurface(megaSurface);
-        megaSurface = copy;
+        if (!packed) return;
+        megaSurface = unpack(IntRect(0, 0, packed->width(), packed->height()));
+        packed.reset();
 #endif
     }
+
+#ifdef __3DS__
+    /* A part of the packed image as a surface */
+    SDL_Surface *unpack(const IntRect &r) const
+    {
+        SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, r.w, r.h, 32, SDL_PIXELFORMAT_ABGR8888);
+        if (!surf)
+            throw Exception(Exception::SDLError, "Error unpacking bitmap: %s", SDL_GetError());
+        SDL_SetSurfaceBlendMode(surf, SDL_BLENDMODE_NONE);
+        for (int y = 0; y < r.h; ++y)
+            packed->copyRow(r.x, r.y + y, r.w, (uint32_t *)((uint8_t *)surf->pixels + y * surf->pitch));
+        return surf;
+    }
+#endif
 
     void fillRect(const IntRect &rect,
                   const Vec4 &color)
@@ -601,37 +616,16 @@ struct ImageCache
 };
 static ImageCache imageCache;
 
-/* mkxp-z-3ds: images over the texture size stay in main memory (a 256x16064 tileset takes 16 MB), and
- * games open the same one several times. Bitmaps of the same file share the surface while one of them
- * is alive; ownMega() gives a bitmap its own copy before it changes. */
-static std::map<std::string, SDL_Surface *> sharedMegas;
-
-static SDL_Surface *findSharedMega(const std::string &name)
-{
-    auto it = sharedMegas.find(name);
-    if (it == sharedMegas.end()) return nullptr;
-    ++it->second->refcount;
-    return it->second;
-}
-
-static void forgetSharedMega(SDL_Surface *surface)
-{
-    for (auto it = sharedMegas.begin(); it != sharedMegas.end(); ++it)
-        if (it->second == surface) {
-            sharedMegas.erase(it);
-            return;
-        }
-}
-
-static void releaseMega(SDL_Surface *surface)
-{
-    if (surface->refcount == 1) forgetSharedMega(surface);
-    SDL_FreeSurface(surface);
-}
+/* mkxp-z-3ds: images over the texture size (tilesets) stay in main memory, packed. Games open the
+ * same one several times: bitmaps of the same file share it while one of them is alive. */
+static std::map<std::string, std::weak_ptr<const PackedImage>> packedImages;
 #endif
 
 struct BitmapOpenHandler : FileSystem::OpenHandler
 {
+#ifdef __3DS__
+    std::shared_ptr<const PackedImage> packed;
+#endif
     // Non-GIF
     SDL_Surface *surface;
     
@@ -648,6 +642,13 @@ struct BitmapOpenHandler : FileSystem::OpenHandler
     
     bool tryRead(SDL_RWops &ops, const char *ext)
     {
+#ifdef __3DS__
+        packed = PackedImage::load(ops, glState.caps.maxTexSize, error);
+        if (packed || !error.empty()) {
+            SDL_RWclose(&ops);
+            return true;
+        }
+#endif
         if (IMG_isGIF(&ops)) {
             // Use libnsgif to initialise the gif data
             gif = new gif_animation;
@@ -721,9 +722,13 @@ Bitmap::Bitmap(const char *filename)
     }
 
 #ifdef __3DS__
-    if (SDL_Surface *shared = findSharedMega(filenameStd)) {
-        initFromSurface(shared, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
-        return;
+    auto known = packedImages.find(filenameStd);
+    if (known != packedImages.end()) {
+        if (auto image = known->second.lock()) {
+            initFromPacked(image, hiresBitmap);
+            return;
+        }
+        packedImages.erase(known);
     }
     if (SDL_Surface *cached = imageCache.get(filenameStd)) {
         initFromSurface(cached, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
@@ -739,6 +744,13 @@ Bitmap::Bitmap(const char *filename)
             // Not loaded with SDL, but I want it to be caught with the same exception type
             throw Exception(Exception::SDLError, "Error loading image '%s': %s", filename, handler.error.c_str());
         }
+#ifdef __3DS__
+        else if (handler.packed) {
+            packedImages[filenameStd] = handler.packed;
+            initFromPacked(handler.packed, hiresBitmap);
+            return;
+        }
+#endif
         else if (!handler.gif && !handler.surface) {
             throw Exception(Exception::SDLError, "Error loading image '%s': %s",
                             filename, SDL_GetError());
@@ -864,8 +876,6 @@ Bitmap::Bitmap(const char *filename)
     p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
     if (imgSurf->w <= glState.caps.maxTexSize && imgSurf->h <= glState.caps.maxTexSize)
         imageCache.put(filenameStd, imgSurf);
-    else
-        sharedMegas[filenameStd] = imgSurf;
 #endif
 
     initFromSurface(imgSurf, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
@@ -1002,6 +1012,10 @@ Bitmap::Bitmap(const Bitmap &other, int frame)
         Debug() << "BUG: High-res Bitmap from Mega Bitmap not tested";
 
         p->selfHires = hiresBitmap;
+#ifdef __3DS__
+        p->packed = other.p->packed;
+        if (!p->packed)
+#endif
         p->megaSurface = SDL_ConvertSurfaceFormat(other.p->megaSurface, p->format->format, 0);
     }
     // TODO: Clean me up
@@ -1133,6 +1147,28 @@ Bitmap::~Bitmap()
 
     loresDispCon.disconnect();
 }
+
+#ifdef __3DS__
+void Bitmap::initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hiresBitmap)
+{
+    p = new BitmapPrivate(this);
+    p->selfHires = hiresBitmap;
+    p->packed = std::move(image);
+    if (width() > INT16_MAX || height() > INT16_MAX)
+    {
+        p->pixmanUseRegion32 = true;
+        pixman_region_fini(&p->tainted);
+        pixman_region32_init(&p->tainted32);
+    }
+    p->addTaintedArea(rect());
+}
+
+std::shared_ptr<const PackedImage> Bitmap::packedImage() const
+{
+    guardDisposed();
+    return p->packed;
+}
+#endif
 
 void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega)
 {
@@ -1703,6 +1739,10 @@ int Bitmap::width() const
 {
     guardDisposed();
     
+#ifdef __3DS__
+    if (p->packed)
+        return p->packed->width();
+#endif
     if (p->megaSurface) {
         return p->megaSurface->w;
     }
@@ -1718,6 +1758,10 @@ int Bitmap::height() const
 {
     guardDisposed();
     
+#ifdef __3DS__
+    if (p->packed)
+        return p->packed->height();
+#endif
     if (p->megaSurface)
         return p->megaSurface->h;
     
@@ -1755,7 +1799,7 @@ void Bitmap::setLores(Bitmap *lores) {
 bool Bitmap::isMega() const{
     guardDisposed();
     
-    return p->megaSurface;
+    return p->isMega();
 }
 
 bool Bitmap::isAnimated() const {
@@ -1950,7 +1994,23 @@ void Bitmap::stretchBlt(IntRect destRect,
     if(shrinkRects(sourceRect.y, sourceRect.h, source.height(), destRect.y, destRect.h, height()))
         return;
     
+#ifdef __3DS__
+    /* of a packed image, unpack only the part that is copied */
+    std::unique_ptr<SDL_Surface, void (*)(SDL_Surface *)> unpacked(nullptr, SDL_FreeSurface);
+    if (source.p->packed)
+    {
+        const IntRect whole = source.rect();
+        const IntRect part = normalizedRect(sourceRect);
+        const int x0 = clamp(part.x, 0, whole.w - 1), y0 = clamp(part.y, 0, whole.h - 1);
+        const int x1 = clamp(part.x + part.w, x0 + 1, whole.w), y1 = clamp(part.y + part.h, y0 + 1, whole.h);
+        unpacked.reset(source.p->unpack(IntRect(x0, y0, x1 - x0, y1 - y0)));
+        sourceRect.x -= x0;
+        sourceRect.y -= y0;
+    }
+    SDL_Surface *srcSurf = unpacked ? unpacked.get() : source.megaSurface();
+#else
     SDL_Surface *srcSurf = source.megaSurface();
+#endif
     SDL_Surface *blitTemp = 0;
     bool touchesTaintedArea = mode != NORMAL || opacity < 255 || p->touchesTaintedArea(destRect);
     bool unpack_subimage = srcSurf && gl.unpack_subimage;
@@ -2816,6 +2876,15 @@ Color Bitmap::getPixel(int x, int y) const
     if (x < 0 || y < 0 || x >= width() || y >= height())
         return Vec4();
 
+#ifdef __3DS__
+    if (p->packed)
+    {
+        uint32_t packedPixel;
+        p->packed->copyRow(x, y, 1, &packedPixel);
+        return Color(packedPixel & 0xFF, (packedPixel >> 8) & 0xFF, (packedPixel >> 16) & 0xFF, packedPixel >> 24);
+    }
+#endif
+
     SDL_Surface *surf = nullptr;
     if (p->megaSurface)
         surf = p->megaSurface;
@@ -2907,6 +2976,14 @@ bool Bitmap::getRaw(void *output, int output_size)
         Debug() << "GAME BUG: Game is calling getRaw on low-res Bitmap; you may want to patch the game to improve graphics quality.";
     }
 
+#ifdef __3DS__
+    if (p->packed) {
+        for (int y = 0; y < height(); ++y)
+            p->packed->copyRow(0, y, width(), (uint32_t *)output + (size_t)y * width());
+        return true;
+    }
+#endif
+
     if (!p->animation.enabled && (p->surface || p->megaSurface)) {
         void *src = (p->megaSurface) ? p->megaSurface->pixels : p->surface->pixels;
         memcpy(output, src, output_size);
@@ -2956,7 +3033,8 @@ void Bitmap::saveToFile(const char *filename)
 
 #ifdef __3DS__
     imageCache.clear();
-    sharedMegas.clear();
+    packedImages.clear();
+    p->ownMega();
     shState->fileSystem().forgetListings();
 #endif
     
@@ -3030,6 +3108,7 @@ void Bitmap::hueChange(int hue)
     if ((hue % 360) == 0)
         return;
     
+    p->ownMega();
     if (p->megaSurface)
     {
         int widthMult = ceil((float) width() / glState.caps.maxTexSize);
@@ -3714,6 +3793,8 @@ SDL_Surface *Bitmap::megaSurface() const
     if (hasHires()) {
         Debug() << "BUG: Called megaSurface() on low-res Bitmap; graphics quality will be degraded.";
     }
+
+    p->ownMega();
 
     return p->megaSurface;
 }
@@ -4422,13 +4503,9 @@ void Bitmap::releaseResources()
         delete p->selfHires;
     }
 
-#ifndef __3DS__
     if (p->megaSurface)
         SDL_FreeSurface(p->megaSurface);
-#endif
 #ifdef __3DS__
-    if (p->megaSurface)
-        releaseMega(p->megaSurface);
     // mkxp-z-3ds: the CPU copy made by getPixel/setPixel (p->surface) is freed in addition to the
     // texture, not instead of it: upstream leaked the texture of every bitmap read with get_pixel
     // (2 MB of linear memory for a 640x480 snapshot on the 3DS).

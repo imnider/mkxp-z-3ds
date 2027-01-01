@@ -6,6 +6,7 @@
 #include "tilerenderer.h"
 
 #include "bitmap.h"
+#include "packedimage.h"
 #include "etc.h"
 #include "etc-internal.h"
 #include "gl-util.h"
@@ -58,10 +59,12 @@ struct Source
 	/* tileset: n -> slot; block: f*48+k -> slot; single: f -> slot; -1 until first drawn */
 	std::vector<int> slots;
 	/* Source image (RGBA8): tiles are composed and uploaded to the atlas on first use, so only
-	 * the tiles a map shows take texture memory. Mega bitmaps (above 1024 px, CPU surfaces) are
-	 * read in place: the caller keeps the bitmap alive until removeSource. Other bitmaps are
+	 * the tiles a map shows take texture memory. Packed bitmaps (PNG over
+	 * 1024 px) are shared; other mega bitmaps (CPU surfaces) are read in place: the caller keeps
+	 * the bitmap alive until removeSource. Other bitmaps are
 	 * copied (they are GPU textures, at most 1024x1024). */
 	const uint8_t *data = nullptr;
+	std::shared_ptr<const PackedImage> packed; /* instead of data, shared with the bitmap */
 	int pitch = 0;
 	std::vector<uint8_t> own;
 	int width = 0, height = 0;
@@ -74,7 +77,7 @@ struct Source
 void blitTile(const Source &s, uint8_t *dst, int dx, int dy, int sx, int sy, int w, int h)
 {
 	for (int y = 0; y < h; ++y) {
-		if (!s.data) {
+		if (!s.data && !s.packed) {
 			memset(dst + ((dy + y) * TILE + dx) * 4, 0, (size_t)w * 4);
 			continue;
 		}
@@ -83,7 +86,10 @@ void blitTile(const Source &s, uint8_t *dst, int dx, int dy, int sx, int sy, int
 		for (int x = 0; x < w; ++x) {
 			int xx = sx + x;
 			if (xx >= 0 && yy >= 0 && xx < s.width && yy < s.height)
-				memcpy(d + x * 4, s.data + (size_t)yy * s.pitch + xx * 4, 4);
+				if (s.packed)
+					s.packed->copyRow(xx, yy, 1, (uint32_t *)(d + x * 4));
+				else
+					memcpy(d + x * 4, s.data + (size_t)yy * s.pitch + xx * 4, 4);
 			else
 				memset(d + x * 4, 0, 4);
 		}
@@ -379,8 +385,11 @@ int TileRenderer::addSource(Bitmap *bitmap, SourceKind kind, double frameSeconds
 	s.frameSeconds = frameSeconds;
 	s.width = bitmap->width();
 	s.height = bitmap->height();
-	bool inPlace = bitmap->isMega() && bitmap->megaSurface();
-	if (inPlace) {
+	s.packed = bitmap->packedImage();
+	bool inPlace = s.packed || (bitmap->isMega() && bitmap->megaSurface());
+	if (s.packed) {
+		/* nothing to copy */
+	} else if (inPlace) {
 		SDL_Surface *surf = bitmap->megaSurface();
 		s.data = static_cast<const uint8_t *>(surf->pixels);
 		s.pitch = surf->pitch;

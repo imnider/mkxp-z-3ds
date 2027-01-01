@@ -251,7 +251,7 @@ RB_METHOD_GUARD(bitmapGetPixel) {
     rb_get_args(argc, argv, "ii", &x, &y RB_ARG_END);
     
     Color value;
-    if (b->surface() || b->megaSurface())
+    if (b->surface() || b->isMega())
         value = b->getPixel(x, y);
     else
         GFX_GUARD_EXC(value = b->getPixel(x, y););
