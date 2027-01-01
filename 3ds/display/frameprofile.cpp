@@ -4,6 +4,7 @@
 
 #include "binding-util.h"
 #include "gl3ds.h"
+#include "packedimage.h"
 
 #include <3ds.h>
 #include <malloc.h>
@@ -34,6 +35,15 @@ RB_METHOD(portalxpProfileRead) {
 	rb_hash_aset(h, rb_str_new_cstr("heap_used_kb"), UINT2NUM((unsigned)mi.uordblks / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_total_kb"), UINT2NUM((unsigned)envGetHeapSize() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_free_kb"), UINT2NUM((unsigned)mi.fordblks / 1024));
+	/* loading PNG files since the program started, in ms */
+	const PackedImage::Times &it = PackedImage::times;
+	const double perMs = SYSCLOCK_ARM11 / 1000.0;
+	rb_hash_aset(h, rb_str_new_cstr("png_images"), UINT2NUM(it.images));
+	rb_hash_aset(h, rb_str_new_cstr("png_read_ms"), rb_float_new(it.read / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_decode_ms"), rb_float_new(it.decode / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_upload_ms"), rb_float_new(it.upload / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_pack_ms"), rb_float_new(it.pack / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_memory_ms"), rb_float_new(it.memory / perMs));
 	unsigned lin, vram, count, dead;
 	gl3dsTextureStats(&lin, &vram, &count, &dead);
 	rb_hash_aset(h, rb_str_new_cstr("tex_linear_kb"), UINT2NUM(lin));

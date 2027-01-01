@@ -32,6 +32,11 @@ public:
 		virtual bool keep(size_t bytes) = 0;
 	};
 
+	// Where the time of load() goes, in system ticks, added up since the program started. memory: asking
+	// how much is free.
+	struct Times { uint64_t read = 0, decode = 0, upload = 0, pack = 0, memory = 0; uint32_t images = 0; };
+	static Times times;
+
 	// Packs a PNG file. Null, with ops back at the start, if it is not a PNG or interlaced; null with
 	// an error if it cannot be read. With a sink that takes the image, the result may have no pixels:
 	// see complete().
