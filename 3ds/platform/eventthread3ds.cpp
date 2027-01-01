@@ -71,7 +71,7 @@ void EventThread::process(RGSSThreadData &rtData) {
 		if (!running) gl3dsCloseRequested(); // before rendering resumes: no new GPU work
 		gl3dsAptResumed(); // rendering paused for HOME or sleep mode continues
 		if (!running) {
-			rmxp3dsCloseRequested();
+			portalxpCloseRequested();
 			rtData.rqTerm.set();
 			break;
 		}

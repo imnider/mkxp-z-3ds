@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// tilerenderer-binding.cpp: Ruby class RMXP3DSTileRenderer (rmxp3ds D17), the native part of the
+// tilerenderer-binding.cpp: Ruby class PortalXPTileRenderer (rmxp3ds D17), the native part of the
 // Essentials map renderer. The Ruby side (rmxp3ds patch set) keeps Essentials' TilemapRenderer
 // interface and calls:
-//   RMXP3DSTileRenderer.new(viewport = nil)
+//   PortalXPTileRenderer.new(viewport = nil)
 //   add_source(bitmap, kind, frame_seconds) -> handle   kind 0: tileset, 1: autotile
 //   remove_source(handle), frame_count(handle)
 //   update(maps, pixel_x, pixel_y, bridge, seconds)
@@ -172,9 +172,9 @@ RB_METHOD(tileRendererGetViewport) {
 DEF_GFX_PROP_OBJ_VAL(TileRenderer, Color, Color, "color")
 DEF_GFX_PROP_OBJ_VAL(TileRenderer, Tone, Tone, "tone")
 
-void rmxp3dsTileRendererBindingInit()
+void portalxpTileRendererBindingInit()
 {
-	VALUE klass = rb_define_class("RMXP3DSTileRenderer", rb_cObject);
+	VALUE klass = rb_define_class("PortalXPTileRenderer", rb_cObject);
 	rb_define_alloc_func(klass, classAllocate<&TileRendererType>);
 	disposableBindingInit<TileRenderer>(klass);
 	_rb_define_method(klass, "initialize", tileRendererInitialize);

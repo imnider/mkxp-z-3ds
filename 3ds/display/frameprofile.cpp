@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// frameprofile.cpp: see frameprofile.h. Ruby module RMXP3DSProfile (read).
+// frameprofile.cpp: see frameprofile.h. Ruby module PortalXPProfile (read).
 #include "frameprofile.h"
 
 #include "binding-util.h"
@@ -11,11 +11,11 @@
 static uint64_t ticks[RP_COUNT];
 static uint64_t frames;
 
-uint64_t rmxp3dsProfileTicks() { return svcGetSystemTick(); }
-void rmxp3dsProfileAdd(Rmxp3dsProfileSlot slot, uint64_t t) { ticks[slot] += t; }
-void rmxp3dsProfileFrame() { ++frames; }
+uint64_t portalxpProfileTicks() { return svcGetSystemTick(); }
+void portalxpProfileAdd(PortalXPProfileSlot slot, uint64_t t) { ticks[slot] += t; }
+void portalxpProfileFrame() { ++frames; }
 
-RB_METHOD(rmxp3dsProfileRead) {
+RB_METHOD(portalxpProfileRead) {
 	RB_UNUSED_PARAM;
 	static const char *const names[RP_COUNT] = {"composite", "limiter", "blit", "present", "gl_draw", "gl_upload", "gl_xform", "draws"};
 	VALUE h = rb_hash_new();
@@ -42,8 +42,8 @@ RB_METHOD(rmxp3dsProfileRead) {
 	return h;
 }
 
-void rmxp3dsProfileBindingInit()
+void portalxpProfileBindingInit()
 {
-	VALUE mod = rb_define_module("RMXP3DSProfile");
-	_rb_define_module_function(mod, "read", rmxp3dsProfileRead);
+	VALUE mod = rb_define_module("PortalXPProfile");
+	_rb_define_module_function(mod, "read", portalxpProfileRead);
 }

@@ -135,7 +135,7 @@ target_link_libraries(mkxp-z PRIVATE
   -Wl,--end-group)
 
 ctr_generate_smdh(mkxp-z.smdh
-  NAME "mkxp-z-3ds"
-  DESCRIPTION "RPG Maker XP runtime (mkxp-z)"
-  AUTHOR "mkxp-z-3ds / rmxp3ds")
+  NAME "Portal XP"
+  DESCRIPTION "RPG Maker XP games (mkxp-z)"
+  AUTHOR "Portal XP contributors")
 ctr_create_3dsx(mkxp-z SMDH mkxp-z.smdh)
