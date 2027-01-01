@@ -429,7 +429,9 @@ bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	// some more than needed: a screen that opens asks for several textures in a row
 	storeUnused((size_t)pw * ph * 4 + (6u << 20));
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
-	return compactLinear(out, pw, ph);
+	if (compactLinear(out, pw, ph)) return true;
+	warnOnce("out of linear memory for a texture (" + std::to_string(pw) + "x" + std::to_string(ph) + ")");
+	return false;
 }
 
 // A texture for drawing or for the CPU, brought back if it was put away. Null if there is none, or no
