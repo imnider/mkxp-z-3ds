@@ -263,7 +263,26 @@ RB_METHOD(_marshalLoad) {
 }
 #endif
 
+#ifdef __3DS__
+/* mkxp-z-3ds: File.exist? and FileTest.exist? ask the SD card each time, which is slow, and games
+ * ask several times per image and sound. Graphics and audio are answered from memory. */
+RB_METHOD(fileExistCached) {
+    if (argc == 1 && RB_TYPE_P(argv[0], T_STRING) && shState) {
+        FileSystem::Existence e = shState->fileSystem().assetExists(StringValueCStr(argv[0]));
+        if (e != FileSystem::UNKNOWN)
+            return rb_bool_new(e == FileSystem::PRESENT);
+    }
+    return rb_funcallv(self, rb_intern("_mkxp_exist_alias"), argc, argv);
+}
+#endif
+
 void fileIntBindingInit() {
+#ifdef __3DS__
+    for (VALUE owner : {rb_cFile, rb_mFileTest}) {
+        rb_define_alias(rb_singleton_class(owner), "_mkxp_exist_alias", "exist?");
+        rb_define_singleton_method(owner, "exist?", RUBY_METHOD_FUNC(fileExistCached), -1);
+    }
+#endif
     VALUE klass = rb_define_class("FileInt", rb_cIO);
 #if RAPI_FULL > 187
     rb_define_alloc_func(klass, classAllocate<&FileIntType>);

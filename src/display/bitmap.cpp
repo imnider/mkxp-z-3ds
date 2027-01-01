@@ -19,6 +19,7 @@
  ** along with mkxp.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <list>
 #include "bitmap.h"
 
 #include <SDL.h>
@@ -503,6 +504,57 @@ struct BitmapPrivate
     }
 };
 
+#ifdef __3DS__
+/* mkxp-z-3ds: the pixels of recently loaded images. Opening and decoding a file takes the 3DS from
+ * 50 to 300 ms, and games free an image only to load it again a moment later (Essentials: the grass
+ * and dust animation on every step). Least recently used out. Only the RGSS thread loads bitmaps. */
+struct ImageCache
+{
+    static const size_t MAX_BYTES = 8u << 20;
+    static const size_t MAX_IMAGE_BYTES = 2u << 20;
+
+    struct Entry { std::string name; SDL_Surface *surface; };
+    std::list<Entry> entries; // most recent first
+    size_t bytes = 0;
+
+    static size_t size(SDL_Surface *s) { return (size_t)s->pitch * s->h; }
+
+    /* A new reference (SDL_FreeSurface releases it), or null */
+    SDL_Surface *get(const std::string &name)
+    {
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->name == name) {
+                entries.splice(entries.begin(), entries, it);
+                ++it->surface->refcount;
+                return it->surface;
+            }
+        return nullptr;
+    }
+
+    /* The caller keeps its reference and must not change the pixels */
+    void put(const std::string &name, SDL_Surface *surface)
+    {
+        if (size(surface) > MAX_IMAGE_BYTES) return;
+        ++surface->refcount;
+        entries.push_front({name, surface});
+        bytes += size(surface);
+        while (bytes > MAX_BYTES) {
+            bytes -= size(entries.back().surface);
+            SDL_FreeSurface(entries.back().surface);
+            entries.pop_back();
+        }
+    }
+
+    void clear()
+    {
+        for (Entry &e : entries) SDL_FreeSurface(e.surface);
+        entries.clear();
+        bytes = 0;
+    }
+};
+static ImageCache imageCache;
+#endif
+
 struct BitmapOpenHandler : FileSystem::OpenHandler
 {
     // Non-GIF
@@ -592,6 +644,13 @@ Bitmap::Bitmap(const char *filename)
             hiresBitmap = nullptr;
         }
     }
+
+#ifdef __3DS__
+    if (SDL_Surface *cached = imageCache.get(filenameStd)) {
+        initFromSurface(cached, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
+        return;
+    }
+#endif
 
     BitmapOpenHandler handler;
     try {
@@ -721,6 +780,13 @@ Bitmap::Bitmap(const char *filename)
     }
 
     SDL_Surface *imgSurf = handler.surface;
+
+#ifdef __3DS__
+    /* Larger images stay in main memory and the game draws on that surface: never share those */
+    p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
+    if (imgSurf->w <= glState.caps.maxTexSize && imgSurf->h <= glState.caps.maxTexSize)
+        imageCache.put(filenameStd, imgSurf);
+#endif
 
     initFromSurface(imgSurf, hiresBitmap, hiresBitmap && hiresBitmap->isMega());
 }
@@ -2801,6 +2867,11 @@ void Bitmap::replaceRaw(void *pixel_data, int size)
 void Bitmap::saveToFile(const char *filename)
 {
     guardDisposed();
+
+#ifdef __3DS__
+    imageCache.clear();
+    shState->fileSystem().forgetListings();
+#endif
     
     if (hasHires()) {
         Debug() << "GAME BUG: Game is calling saveToFile on low-res Bitmap; you may want to patch the game to improve graphics quality.";

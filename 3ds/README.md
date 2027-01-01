@@ -183,6 +183,13 @@ involved.
   | D-pad or circle pad | directions |
 
   These are mkxp-z's default controller bindings.
+- **Saves:** `System.data_directory` is `sdmc:/portal-xp/saves/<game folder>`, without a slash at the end.
+- **File access** (the SD card is slow, above all to look names up):
+  - `src/filesystem/filesystem.cpp`: each directory is listed once and the listing is kept. A name that
+    is not in it makes the engine list the directory again.
+  - `File.exist?` and `FileTest.exist?` answer from those listings for `Graphics/`, `Audio/`, `Fonts/`
+    and `Game.rgss*`. A file that a script writes there with `File.open` is not noticed.
+  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (8 MiB).
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
     `sdmc:/portal-xp/mkxp-stderr.txt`. The shutdown writes one `exit: <step>` line per step (flushed),

@@ -70,6 +70,20 @@ void startWatchdog() {
 		fprintf(stderr, "exit: cannot start the watchdog\n");
 }
 
+// Where the game saves (System.data_directory): sdmc:/portal-xp/saves/<game folder>, apart from the
+// game so that replacing its folder keeps the saves. SDL's default is sdmc:/3ds/<title>/. No slash at
+// the end, because games append "/Game.rxdata".
+std::string saveDirectory(std::string gameDir) {
+	while (!gameDir.empty() && gameDir.back() == '/') gameDir.pop_back();
+	std::string dir = "sdmc:/portal-xp/saves";
+	mkdir("sdmc:/portal-xp", 0777);
+	mkdir(dir.c_str(), 0777);
+	dir += "/" + gameDir.substr(gameDir.find_last_of("/:") + 1);
+	if (mkdir(dir.c_str(), 0777) != 0 && errno != EEXIST)
+		fprintf(stderr, "cannot create %s: %s\n", dir.c_str(), strerror(errno));
+	return dir;
+}
+
 // RGSS thread: GL table, shared state (filesystem, graphics, input, audio, fonts), then the
 // script binding (Ruby). Errors before the scripts run end up in rgssErrorMsg.
 void rgssThreadFun(void *userdata) {
@@ -147,6 +161,7 @@ int main(int argc, char *argv[]) {
 		} catch (const Exception &exc) {
 			error = exc.msg;
 		}
+		conf->customDataPath = saveDirectory(gameDirStr);
 		// rmxp3ds D15: render the game screen at 3DS height. mkxp-z's Hires mode scales the screen
 		// buffers by framebufferScalingFactor (bitmaps keep their size, hook in bitmap.cpp); the
 		// default factor fits RGSS1's 640x480 into 240 lines, mkxp.json can set another one.

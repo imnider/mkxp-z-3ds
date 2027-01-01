@@ -13,7 +13,7 @@
 //   LOOPSTART=0 with LOOPLENGTH loops 0..LOOPLENGTH (upstream loops the whole file; the
 //   converter writes it for MIDI so the reverb tail stays outside the loop), and LOOPSTART
 //   alone loops from there to the end of the file.
-// - MIDI is not played on the 3DS: rmxp3ds-convert renders it to Ogg Vorbis on the PC. A file
+// - MIDI is not played on the 3DS: portal-xp-convert would have to render it to Ogg Vorbis on the PC. A file
 //   in a format the runtime cannot play is skipped silently (one line on stderr); a missing file
 //   raises like upstream.
 // - Needs the DSP firmware sdmc:/3ds/dspfirm.cdc; without it the game runs silently.

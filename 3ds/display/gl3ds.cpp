@@ -1305,16 +1305,18 @@ void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *d
 	}
 	GLint rowLen = st.unpackRowLength > 0 ? st.unpackRowLength : w;
 	data += ((size_t)st.unpackSkipRows * rowLen + st.unpackSkipPixels) * 4;
-	uint8_t *dst = (uint8_t *)t.tex.data;
+	// tiledOffset is a sum of an x part and a y part: compute each column's part once, then move
+	// whole texels (bytes in memory: A B G R)
+	u32 *dst = (u32 *)t.tex.data;
+	static u32 column[MAX_TEX]; // only the RGSS thread draws
+	for (GLsizei col = 0; col < w; col++) column[col] = tiledOffset(x + col, 0, t.pw) / 4;
 	for (GLsizei row = 0; row < h; row++) {
-		const uint8_t *src = data + (size_t)row * rowLen * 4;
-		for (GLsizei col = 0; col < w; col++, src += 4) {
-			uint8_t *d = dst + tiledOffset(x + col, t.ph - 1 - (y + row), t.pw); // A B G R
-			if (format == GL_BGRA) {
-				d[0] = src[3], d[1] = src[0], d[2] = src[1], d[3] = src[2];
-			} else {
-				d[0] = src[3], d[1] = src[2], d[2] = src[1], d[3] = src[0];
-			}
+		const u32 *src = (const u32 *)(data + (size_t)row * rowLen * 4);
+		u32 *line = dst + tiledOffset(0, t.ph - 1 - (y + row), t.pw) / 4;
+		if (format == GL_BGRA) {
+			for (GLsizei col = 0; col < w; col++) line[column[col]] = (src[col] << 8) | (src[col] >> 24);
+		} else {
+			for (GLsizei col = 0; col < w; col++) line[column[col]] = __builtin_bswap32(src[col]);
 		}
 	}
 }

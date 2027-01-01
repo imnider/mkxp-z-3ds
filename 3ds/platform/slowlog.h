@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// mkxp-z-3ds: notes slow operations on stderr (sdmc:/rmxp3ds/mkxp-stderr.txt), to find what
+// mkxp-z-3ds: notes slow operations on stderr (sdmc:/portal-xp/mkxp-stderr.txt), to find what
 // stalls frames on the console. A SlowLog in a scope writes one line when the scope took
 // SLOW_LOG_MS or longer: "slow: <what> <name> <ms> ms".
 #pragma once

@@ -32,6 +32,10 @@
 #include "sharedstate.h"
 
 #include <physfs.h>
+#ifdef __3DS__
+#include <SDL_mutex.h>
+#include <strings.h>
+#endif
 
 #include <algorithm>
 #include <stack>
@@ -278,6 +282,14 @@ struct FileSystemPrivate {
   /* This is for compatibility with games that take Windows'
    * case insensitivity for granted */
   bool havePathCache;
+
+#ifdef __3DS__
+  /* mkxp-z-3ds: without the path cache, openRead lists the whole directory for every file it
+   * opens, which takes the SD card 100 ms and more. Keep each listing after its first use:
+   * lower case directory -> file names, sorted without case. */
+  BoostHash<std::string, std::vector<std::string>> listings;
+  SDL_mutex *listingsLock = SDL_CreateMutex(); /* audio opens files on other threads */
+#endif
 };
 
 static void throwPhysfsError(const char *desc) {
@@ -611,6 +623,91 @@ openReadEnumCB(void *d, const char *dirpath, const char *filename) {
   return PHYSFS_ENUM_OK;
 }
 
+#ifdef __3DS__
+static PHYSFS_EnumerateCallbackResult listingCB(void *d, const char *, const char *fname) {
+  static_cast<std::vector<std::string> *>(d)->push_back(fname);
+  return PHYSFS_ENUM_OK;
+}
+
+static bool lessNoCase(const std::string &a, const std::string &b) {
+  return strcasecmp(a.c_str(), b.c_str()) < 0;
+}
+
+/* The names in dir that are `file`, or `file` plus an extension. A name that is not in the kept
+ * listing may be new (the game writes files too), so the directory is listed again once. */
+static std::vector<std::string> findInListing(FileSystemPrivate *p, const char *dir,
+                                              const char *file, size_t fileN) {
+  std::string key(dir);
+  strTolower(key);
+  std::string name(file, fileN);
+  std::vector<std::string> found;
+
+  SDL_LockMutex(p->listingsLock);
+  bool fresh = !p->listings.contains(key);
+  for (;;) {
+    std::vector<std::string> &list = p->listings[key];
+    if (fresh) {
+      list.clear();
+      PHYSFS_enumerate(dir, listingCB, &list);
+      std::sort(list.begin(), list.end(), lessNoCase);
+    }
+    for (auto it = std::lower_bound(list.begin(), list.end(), name, lessNoCase);
+         it != list.end() && strncasecmp(it->c_str(), name.c_str(), fileN) == 0; ++it) {
+      char last = (*it)[fileN];
+      if (last == '.' || last == '\0')
+        found.push_back(*it);
+    }
+    if (!found.empty() || fresh)
+      break;
+    fresh = true;
+  }
+  SDL_UnlockMutex(p->listingsLock);
+
+  return found;
+}
+
+FileSystem::Existence FileSystem::assetExists(const char *filename) {
+  if (p->havePathCache)
+    return UNKNOWN;
+  while (filename[0] == '.' && filename[1] == '/')
+    filename += 2;
+  const bool archive = strncasecmp(filename, "Game.rgss", 9) == 0 && !strchr(filename, '/');
+  if (!archive && strncasecmp(filename, "Graphics/", 9) != 0 &&
+      strncasecmp(filename, "Audio/", 6) != 0 && strncasecmp(filename, "Fonts/", 6) != 0)
+    return UNKNOWN;
+
+  /* Leave unusual paths to the system */
+  std::string path(filename);
+  if (path.back() == '/' || path.find("//") != std::string::npos ||
+      path.find("/.") != std::string::npos || path.find('\\') != std::string::npos)
+    return UNKNOWN;
+
+  size_t slash = path.rfind('/');
+  std::string dir = slash == std::string::npos ? "" : path.substr(0, slash);
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  std::string key = dir;
+  strTolower(key);
+
+  SDL_LockMutex(p->listingsLock);
+  bool fresh = !p->listings.contains(key);
+  std::vector<std::string> &list = p->listings[key];
+  if (fresh) {
+    PHYSFS_enumerate(dir.c_str(), listingCB, &list);
+    std::sort(list.begin(), list.end(), lessNoCase);
+  }
+  bool present = std::binary_search(list.begin(), list.end(), name, lessNoCase);
+  SDL_UnlockMutex(p->listingsLock);
+
+  return present ? PRESENT : MISSING;
+}
+
+void FileSystem::forgetListings() {
+  SDL_LockMutex(p->listingsLock);
+  p->listings.clear();
+  SDL_UnlockMutex(p->listingsLock);
+}
+#endif
+
 void FileSystem::openRead(OpenHandler &handler, const char *filename) {
   std::string filename_nm = normalize(filename, false, false);
   char buffer[512];
@@ -649,7 +746,16 @@ void FileSystem::openRead(OpenHandler &handler, const char *filename) {
     for (size_t i = 0; i < fileList.size(); ++i)
       openReadEnumCB(&data, dir, fileList[i].c_str());
   } else {
+#ifdef __3DS__
+    for (const std::string &name : findInListing(p, dir, file, data.filenameN)) {
+      /* The same name up to case: FAT does not tell them apart either */
+      data.filename = name.c_str();
+      if (openReadEnumCB(&data, dir, name.c_str()) != PHYSFS_ENUM_OK)
+        break;
+    }
+#else
     PHYSFS_enumerate(dir, openReadEnumCB, &data);
+#endif
   }
 
   if (data.physfsError)
