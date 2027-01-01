@@ -42,8 +42,14 @@ RB_METHOD(portalxpProfileRead) {
 	return h;
 }
 
+static VALUE textureSizes(VALUE)
+{
+	return rb_str_new_cstr(gl3dsTextureSizes().c_str());
+}
+
 void portalxpProfileBindingInit()
 {
 	VALUE mod = rb_define_module("PortalXPProfile");
+	rb_define_module_function(mod, "texture_sizes", RUBY_METHOD_FUNC(textureSizes), 0);
 	_rb_define_module_function(mod, "read", portalxpProfileRead);
 }

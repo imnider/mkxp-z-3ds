@@ -3,6 +3,8 @@
 #ifndef GL3DS_H
 #define GL3DS_H
 
+#include <string>
+
 // Ends the frame: shows what was drawn into framebuffer 0 on the top screen. Called by
 // Graphics where the desktop build calls SDL_GL_SwapWindow (hook in src/display/graphics.cpp).
 void gl3dsPresent();
@@ -20,6 +22,9 @@ void gl3dsCloseRequested();
 bool gl3dsShutdown();
 // Texture memory known to gl3ds, for the frame profile (KiB, count).
 void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, unsigned *deadKb);
+
+// Textures by size in memory, for diagnosis: "1024x1024 2, 512x512 9 (VRAM 1), ...", largest first.
+std::string gl3dsTextureSizes();
 
 // False when there was no memory for the texture's pixels.
 bool gl3dsTextureReady(unsigned name);

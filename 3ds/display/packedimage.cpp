@@ -25,6 +25,8 @@ uint32_t bigEndian(const uint8_t *b) {
 }
 } // namespace
 
+const int PackedImage::STRIP;
+
 PackedImage::Strip PackedImage::pack(const uint32_t *pixels, size_t count) {
 	Strip s;
 	s.index.resize(count);
@@ -106,6 +108,22 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, int maxSize, std:
 		return nullptr;
 	}
 	return image;
+}
+
+std::shared_ptr<PackedImage> PackedImage::fromPixels(const uint32_t *pixels, int width, int height) {
+	auto image = std::make_shared<PackedImage>();
+	image->w = width;
+	image->h = height;
+	image->strips.reserve((height + STRIP - 1) / STRIP);
+	for (int y = 0; y < height; y += STRIP)
+		image->strips.push_back(pack(pixels + (size_t)y * width, (size_t)std::min(STRIP, height - y) * width));
+	return image;
+}
+
+size_t PackedImage::bytes() const {
+	size_t sum = 0;
+	for (const Strip &s : strips) sum += s.index.size() + s.colors.size() * 4;
+	return sum;
 }
 
 void PackedImage::copyRow(int x, int y, int count, uint32_t *out) const {

@@ -24,6 +24,10 @@ public:
 	// if it is smaller, not a PNG or interlaced; null with an error if it cannot be read.
 	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, int maxSize, std::string &error);
 
+	// Packs pixels that are already in memory. Throws std::bad_alloc.
+	static std::shared_ptr<PackedImage> fromPixels(const uint32_t *pixels, int width, int height);
+
+	size_t bytes() const;
 	int width() const { return w; }
 	int height() const { return h; }
 

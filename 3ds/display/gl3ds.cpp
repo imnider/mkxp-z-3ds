@@ -29,6 +29,7 @@
 #include "sharedstate.h"
 #include "gl-fun.h"
 #include "gl3ds.h"
+#include "packedimage.h"
 #include "frameprofile.h"
 
 #include <3ds.h>
@@ -42,6 +43,7 @@
 #include <cmath>
 #include <array>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -111,6 +113,8 @@ struct Tex {
 	bool repeat = false;
 	bool inVram = false; // moved to VRAM when first rendered into (PICA render targets must be in VRAM)
 	u32 useSerial = 0;   // last frame that sampled or rendered into it (see State::frameSerial)
+	u32 lastUse = 0;     // State::draws at the last access of any kind
+	std::shared_ptr<PackedImage> stored; // the pixels, while the texture is put away (storeUnused)
 };
 
 struct Buffer {
@@ -162,6 +166,7 @@ struct State {
 	// finished on the GPU.
 	u32 frameSerial = 1;
 	u32 completedSerial = 0;
+	u32 draws = 1; // draw calls so far, see storeUnused
 	// GX queue entries used by the frame being built: citro3d's queue holds 32 (base.c
 	// gxQueue.maxEntries) until C3D_FrameBegin empties it; libctru panics when it is full
 	// (gxqueue.c). An in-frame C3D_SyncTextureCopy adds two (command list split + copy).
@@ -197,6 +202,8 @@ struct State {
 	// deferred deletions: released objects that a submitted or queued frame may still use
 	std::vector<C3D_Tex> deadTextures;
 	std::vector<C3D_RenderTarget *> deadTargets;
+
+	unsigned storedCount = 0, restoredCount = 0; // textures put away and brought back so far
 
 	std::map<std::string, bool> warned;
 } st;
@@ -379,8 +386,40 @@ bool compactLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	return false;
 }
 
-// Allocates a linear-memory texture. If memory is short, waits for the GPU (deferred deletions and
-// unfinished frames hold memory), then drops cached images, then closes gaps.
+// What the heap can still give: free blocks and the part malloc has not claimed yet.
+size_t heapFree() {
+	const struct mallinfo mi = mallinfo();
+	return envGetHeapSize() - std::min<size_t>(envGetHeapSize(), mi.uordblks);
+}
+
+// Games keep many textures they are not showing: the map behind a battle, images they forgot to
+// dispose. Packs those not used for the longest time into the heap (about a quarter of the size, see
+// packedimage.h) until `want` bytes of linear memory are free. usable() brings one back when it is
+// needed. Never takes the textures of the draw call being prepared. Leaves HEAP_RESERVE for the
+// game. GPU idle, outside a frame.
+void storeUnused(size_t want) {
+	const size_t HEAP_RESERVE = 6u << 20;
+	std::vector<Tex *> order;
+	for (auto &kv : st.textures) {
+		Tex &t = kv.second;
+		if (t.allocated && !t.inVram && t.tex.size >= 4096 && t.lastUse != st.draws) order.push_back(&t);
+	}
+	std::sort(order.begin(), order.end(), [](const Tex *a, const Tex *b) { return a->lastUse < b->lastUse; });
+	for (Tex *t : order) {
+		if (linearSpaceFree() >= want || heapFree() < HEAP_RESERVE + t->tex.size) return;
+		try {
+			t->stored = PackedImage::fromPixels((const u32 *)t->tex.data, t->pw, t->ph);
+		} catch (const std::bad_alloc &) {
+			return;
+		}
+		C3D_TexDelete(&t->tex);
+		t->allocated = false;
+		st.storedCount++;
+	}
+}
+
+// Allocates a linear-memory texture. If memory is short: waits for the GPU (deferred deletions and
+// unfinished frames hold memory), drops cached images, puts away unused textures, closes gaps.
 bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	if (!st.deadTextures.empty() || !st.deadTargets.empty()) {
@@ -390,7 +429,28 @@ bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	Bitmap::freeCaches(); // images kept in linear memory for speed
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	syncGpu();
+	// some more than needed: a screen that opens asks for several textures in a row
+	storeUnused((size_t)pw * ph * 4 + (6u << 20));
+	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	return compactLinear(out, pw, ph);
+}
+
+// A texture for drawing or for the CPU, brought back if it was put away. Null if there is none, or no
+// memory for it. May end the frame being built.
+Tex *usable(GLuint name) {
+	Tex *t = texture(name);
+	if (!t) return nullptr;
+	t->lastUse = st.draws;
+	if (t->allocated) return t;
+	if (!t->stored || !allocLinear(&t->tex, t->pw, t->ph)) return nullptr;
+	for (int y = 0; y < t->ph; y++) t->stored->copyRow(0, y, t->pw, (u32 *)t->tex.data + (size_t)y * t->pw);
+	C3D_TexFlush(&t->tex);
+	t->stored.reset();
+	t->allocated = true;
+	t->inVram = false;
+	t->useSerial = 0;
+	st.restoredCount++;
+	return t;
 }
 
 // Before the CPU writes a texture: if a frame that used it may still be running, a linear texture
@@ -476,8 +536,7 @@ Tex *framebufferTexture() {
 	if (st.framebuffer == 0) return nullptr;
 	auto it = st.framebuffers.find(st.framebuffer);
 	if (it == st.framebuffers.end()) return nullptr;
-	Tex *t = texture(it->second);
-	return t && t->allocated ? t : nullptr;
+	return usable(it->second);
 }
 
 // Render target of the bound framebuffer (nullptr: nothing to draw into). Sets *screen for the
@@ -1122,6 +1181,7 @@ void emit(const std::vector<CpuVtx> &verts, C3D_RenderTarget *target, bool scree
 // program, textures and state; clearQuad draws a quad of quadColor over the whole target.
 void draw(GLsizei count, uintptr_t indexOffset, bool clearQuad = false, const float *quadColor = nullptr) {
 	if (closing) return;
+	st.draws++;
 	bool screen;
 	Tex *targetTex;
 	C3D_RenderTarget *target = currentTarget(&screen, &targetTex); // may end the frame
@@ -1156,8 +1216,8 @@ void draw(GLsizei count, uintptr_t indexOffset, bool clearQuad = false, const fl
 	const uint16_t *indices = (const uint16_t *)(ib->second.data.data() + indexOffset);
 	Units units = unitsFor(prog);
 	for (int i = 0; i < units.n; i++) {
-		tex[i] = texture(st.boundTex[units.gl[i]]);
-		if (!tex[i] || !tex[i]->allocated) return;
+		tex[i] = usable(st.boundTex[units.gl[i]]);
+		if (!tex[i]) return;
 		if (tex[i] == targetTex) {
 			warnOnce("feedback loop (texture is the render target): skipped");
 			return;
@@ -1245,8 +1305,8 @@ void APIENTRY readPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, 
 	size_t bpp = (format == GL_RGBA || format == GL_BGRA) ? 4 : 3;
 	memset(pixels, 0, (size_t)w * (size_t)h * bpp);
 	auto it = st.framebuffers.find(st.framebuffer);
-	Tex *t = it == st.framebuffers.end() ? nullptr : texture(it->second);
-	if (!t || !t->allocated) {
+	Tex *t = it == st.framebuffers.end() ? nullptr : usable(it->second);
+	if (!t) {
 		warnOnce("ReadPixels only supports texture framebuffers");
 		return;
 	}
@@ -1314,6 +1374,7 @@ void APIENTRY genTextures(GLsizei n, GLuint *t) {
 void releaseTex(Tex &t) {
 	if (t.target) st.deadTargets.push_back(t.target);
 	if (t.allocated) st.deadTextures.push_back(t.tex);
+	t.stored.reset();
 	t.target = nullptr;
 	t.allocated = false;
 	t.inVram = false;
@@ -1364,6 +1425,8 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 	// freed when the GPU is done with it; a texture in VRAM gets new linear memory (its content is
 	// replaced anyway, and the CPU cannot write VRAM)
 	if (t->allocated && (t->w != w || t->h != h || t->inVram)) releaseTex(*t);
+	t->stored.reset();
+	t->lastUse = st.draws;
 	t->w = w, t->h = h;
 	if (w > MAX_TEX || h > MAX_TEX) {
 		warnOnce("texture larger than 1024 px not supported yet: " + std::to_string(w) + "x" + std::to_string(h));
@@ -1371,10 +1434,9 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 	}
 	if (!t->allocated) {
 		t->pw = pow2(w), t->ph = pow2(h);
-		bool ok = allocLinear(&t->tex, t->pw, t->ph);
-		if (!ok && shState) {
-			shState->texPool().clear(); // disposed bitmaps kept for reuse
-			syncGpu();
+		bool ok = C3D_TexInit(&t->tex, t->pw, t->ph, GPU_RGBA8);
+		if (!ok) {
+			if (shState) shState->texPool().clear(); // disposed bitmaps kept for reuse
 			ok = allocLinear(&t->tex, t->pw, t->ph);
 		}
 		if (!ok) { // it will look empty
@@ -1397,8 +1459,8 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 
 void APIENTRY texSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum, const GLvoid *data) {
 	PortalXPProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
-	Tex *t = texture(st.boundTex[st.activeUnit]);
-	if (!t || !t->allocated || !data) return;
+	Tex *t = data ? usable(st.boundTex[st.activeUnit]) : nullptr;
+	if (!t) return;
 	if (x < 0 || y < 0 || x + w > t->w || y + h > t->h) return;
 	if (!makeCpuAccessible(*t)) return;
 	prepareCpuWrite(*t, true); // draws queued before must see the old content
@@ -1585,7 +1647,7 @@ void APIENTRY bindVertexArray(GLuint a) { st.boundVertexArray = a; }
 // (KiB) and their count, plus textures waiting for deferred deletion.
 bool gl3dsTextureReady(unsigned name) {
 	Tex *t = texture(name);
-	return t && t->allocated;
+	return t && (t->allocated || t->stored);
 }
 
 void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, unsigned *deadKb) {
@@ -1598,6 +1660,30 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 	}
 	for (C3D_Tex &t : st.deadTextures) dead += t.size;
 	*linearKb = lin / 1024, *vramKb = vram / 1024, *count = n, *deadKb = dead / 1024;
+}
+
+std::string gl3dsTextureSizes() {
+	struct Count { size_t bytes = 0; int all = 0, vram = 0; };
+	std::map<std::string, Count> counts;
+	for (auto &kv : st.textures) {
+		const Tex &t = kv.second;
+		if (!t.allocated) continue;
+		Count &c = counts[std::to_string(t.pw) + "x" + std::to_string(t.ph)];
+		c.bytes += t.tex.size, c.all++, c.vram += t.inVram;
+	}
+	std::vector<std::pair<std::string, Count>> order(counts.begin(), counts.end());
+	std::sort(order.begin(), order.end(), [](const std::pair<std::string, Count> &a, const std::pair<std::string, Count> &b) { return a.second.bytes > b.second.bytes; });
+	size_t stored = 0, count = 0;
+	for (auto &kv : st.textures)
+		if (kv.second.stored) stored += kv.second.stored->bytes(), count++;
+	std::string out = "put away " + std::to_string(count) + " (" + std::to_string(stored / 1024) + " KiB), " +
+	                  std::to_string(st.storedCount) + " so far, back " + std::to_string(st.restoredCount);
+	for (auto &e : order) {
+		if (!out.empty()) out += ", ";
+		out += e.first + " " + std::to_string(e.second.all);
+		if (e.second.vram) out += " (VRAM " + std::to_string(e.second.vram) + ")";
+	}
+	return out;
 }
 
 void gl3dsAptResumed() {

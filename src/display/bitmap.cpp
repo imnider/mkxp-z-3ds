@@ -328,6 +328,8 @@ struct BitmapPrivate
         surface = SDL_CreateRGBSurface(0, getGLTypes().width, getGLTypes().height, format->BitsPerPixel,
                                        format->Rmask, format->Gmask,
                                        format->Bmask, format->Amask);
+        if (!surface)
+            throw Exception(Exception::SDLError, "Error reading bitmap: %s", SDL_GetError());
     }
     
     void clearTaintedArea()

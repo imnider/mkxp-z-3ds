@@ -40,6 +40,7 @@ const int TILE = 32;
 const int PAGE = 1024;
 const int SLOTS_PER_ROW = PAGE / TILE;
 const int SLOTS_PER_PAGE = SLOTS_PER_ROW * SLOTS_PER_ROW;
+const unsigned KEEP_FRAMES = 120;
 const int AUTOTILE_IDS = 48;
 const int TILESET_START = 384;
 const int MAX_PRIORITY = 7;
@@ -58,6 +59,7 @@ struct Source
 	double frameSeconds = 0.25;
 	/* tileset: n -> slot; block: f*48+k -> slot; single: f -> slot; -1 until first drawn */
 	std::vector<int> slots;
+	std::vector<unsigned> lastUse; /* frame each tile was last drawn in; autotiles: each sub-tile */
 	/* Source image (RGBA8): tiles are composed and uploaded to the atlas on first use, so only
 	 * the tiles a map shows take texture memory. Packed bitmaps (PNG over
 	 * 1024 px) are shared; other mega bitmaps (CPU surfaces) are read in place: the caller keeps
@@ -107,6 +109,7 @@ struct TileRendererPrivate
 
 	std::vector<TEX::ID> pages;
 	std::vector<int> freeSlots;   /* slot = page * SLOTS_PER_PAGE + index */
+	unsigned frame = KEEP_FRAMES; /* updates so far */
 	std::vector<Source> sources;
 
 	int cols, rows;               /* screen grid */
@@ -122,8 +125,22 @@ struct TileRendererPrivate
 	TileRendererPrivate(Viewport *vp);
 	~TileRendererPrivate();
 
+	/* Takes the slots of tiles not drawn for KEEP_FRAMES. Without this the atlas ends up with every
+	 * tile of every map the player has walked on: 16 MB and more in Essentials' tilesets. */
+	void freeUnusedSlots()
+	{
+		for (Source &s : sources)
+			for (size_t i = 0; i < s.slots.size(); ++i)
+				if (s.slots[i] >= 0 && s.lastUse[i % s.lastUse.size()] + KEEP_FRAMES <= frame) {
+					freeSlots.push_back(s.slots[i]);
+					s.slots[i] = -1;
+				}
+	}
+
 	int allocSlot()
 	{
+		if (freeSlots.empty())
+			freeUnusedSlots();
 		if (freeSlots.empty()) {
 			TEX::ID tex = TEX::gen();
 			TEX::bind(tex);
@@ -164,6 +181,7 @@ struct TileRendererPrivate
 	{
 		if (index < 0 || index >= (int)s.slots.size())
 			return -1;
+		s.lastUse[index % s.lastUse.size()] = frame;
 		if (s.slots[index] >= 0)
 			return s.slots[index];
 		if (s.autotile) {
@@ -419,6 +437,8 @@ int TileRenderer::addSource(Bitmap *bitmap, SourceKind kind, double frameSeconds
 		s.slots.assign((size_t)s.frames * AUTOTILE_IDS, -1);
 	}
 
+	s.lastUse.assign(!s.autotile ? s.slots.size() : s.single ? 1 : AUTOTILE_IDS, 0);
+
 	int handle = -1;
 	for (size_t i = 0; i < p->sources.size() && handle < 0; ++i)
 		if (!p->sources[i].used)
@@ -463,6 +483,7 @@ void TileRenderer::update(const std::vector<MapInput> &maps, int pixelX, int pix
 {
 	guardDisposed();
 	const int cols = p->cols, rows = p->rows;
+	++p->frame;
 	std::fill(p->cells.begin(), p->cells.end(), TileRendererPrivate::Cell{-1, 0});
 
 	for (const MapInput &m : maps) {
