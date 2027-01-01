@@ -81,11 +81,28 @@ for f in "${INPUTS[@]}"; do
 done
 INPUT_ID="$( (sha256sum "${INPUTS[@]}" | cut -d' ' -f1; meson --version) | sha256sum | cut -d' ' -f1)"
 
-# fetch NAME URL SHA256: downloads URL to DL/NAME unless present with the right checksum.
+# mirror NAME: prints a second URL for archives whose own server is often unavailable (Debian's
+# copy of the same file; the checksum is checked all the same).
+mirror() {
+  local pool=https://deb.debian.org/debian/pool/main
+  case "$1" in
+    uchardet-0.0.8.tar.xz) echo "$pool/u/uchardet/uchardet_0.0.8.orig.tar.xz" ;;
+    pixman-0.46.4.tar.gz) echo "$pool/p/pixman/pixman_0.46.4.orig.tar.gz" ;;
+  esac
+}
+
+# fetch NAME URL SHA256: downloads URL (or its mirror) to DL/NAME unless present with the right
+# checksum.
 fetch() {
-  local name="$1" url="$2" sum="$3"
+  local name="$1" url="$2" sum="$3" alt
   if [ -f "$DL/$name" ] && echo "$sum  $DL/$name" | sha256sum -c --quiet - 2>/dev/null; then return; fi
-  curl -fsSL --retry 3 -o "$DL/$name.part" "$url"
+  if ! curl -fsSL --retry 3 -o "$DL/$name.part" "$url"; then
+    alt="$(mirror "$name")"
+    [ -n "$alt" ] || { echo "build.sh: cannot download $url" >&2; exit 1; }
+    echo "build.sh: $url failed, trying $alt" >&2
+    curl -fsSL --retry 3 -o "$DL/$name.part" "$alt"
+    url="$alt"
+  fi
   echo "$sum  $DL/$name.part" | sha256sum -c --quiet - \
     || { echo "build.sh: checksum mismatch for $url" >&2; rm -f "$DL/$name.part"; exit 1; }
   mv "$DL/$name.part" "$DL/$name"
