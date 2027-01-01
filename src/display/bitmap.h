@@ -125,6 +125,8 @@ public:
 	/* mkxp-z-3ds: see packedimage.h */
 	void initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hiresBitmap);
 	std::shared_ptr<const PackedImage> packedImage() const; /* null if this bitmap has none */
+	/* The same pixels as this bitmap, if they are still in memory. Reading a texture back is slow. */
+	std::shared_ptr<const PackedImage> sourceImage() const;
 #endif
 
 	Bitmap *spawnChild(bool forSprite = false);

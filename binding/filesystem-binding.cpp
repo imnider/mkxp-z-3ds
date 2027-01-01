@@ -36,6 +36,13 @@
 
 #if RAPI_MAJOR >= 2
 #include <ruby/thread.h>
+
+#ifdef __3DS__
+#include <algorithm>
+#include <list>
+#include <string>
+#include <strings.h>
+#endif
 #endif
 
 static void fileIntFreeInstance(void *inst) {
@@ -159,9 +166,60 @@ RB_METHOD(fileIntPos) {
 }
 #endif
 
+#ifdef __3DS__
+/* mkxp-z-3ds: the contents of map files read lately. Essentials loads the map it enters and those around
+ * it on every change; from the SD card each takes about 50 ms. Not the objects: games change them. */
+struct MapFiles {
+    static const size_t MAX_FILE = 256 * 1024, MAX_BYTES = 1024 * 1024;
+    struct File { std::string name, data; };
+    std::list<File> files; // last used first
+    size_t bytes = 0;
+
+    static bool wants(const char *name) { return strncasecmp(name, "Data/Map", 8) == 0; }
+    std::list<File>::iterator find(const char *name) {
+        return std::find_if(files.begin(), files.end(), [name](const File &f) { return strcasecmp(f.name.c_str(), name) == 0; });
+    }
+    const std::string *get(const char *name) {
+        auto it = find(name);
+        if (it == files.end()) return nullptr;
+        files.splice(files.begin(), files, it);
+        return &it->data;
+    }
+    void forget(const char *name) {
+        auto it = find(name);
+        if (it == files.end()) return;
+        bytes -= it->data.size();
+        files.erase(it);
+    }
+    void put(const char *name, const char *data, size_t size) {
+        if (size > MAX_FILE) return;
+        try {
+            files.push_front(File{name, std::string(data, size)});
+        } catch (const std::bad_alloc &) {
+            return;
+        }
+        bytes += size;
+        while (bytes > MAX_BYTES) {
+            bytes -= files.back().data.size();
+            files.pop_back();
+        }
+    }
+};
+static MapFiles mapFiles;
+#endif
+
 VALUE
 kernelLoadDataInt(const char *filename, bool rubyExc, bool raw) {
     //rb_gc_start();
+#ifdef __3DS__
+    const bool isMap = !raw && MapFiles::wants(filename);
+    if (isMap) {
+        if (const std::string *kept = mapFiles.get(filename)) {
+            VALUE data = rb_str_new(kept->data(), kept->size());
+            return rb_funcall2(rb_const_get(rb_cObject, rb_intern("Marshal")), rb_intern("load"), 1, &data);
+        }
+    }
+#endif
     
     VALUE port = fileIntForPath(filename, rubyExc);
     VALUE result;
@@ -170,6 +228,9 @@ kernelLoadDataInt(const char *filename, bool rubyExc, bool raw) {
         
         // FIXME need to catch exceptions here with begin rescue
         VALUE data = fileIntRead(0, 0, port);
+#ifdef __3DS__
+        if (isMap && RB_TYPE_P(data, RUBY_T_STRING)) mapFiles.put(filename, RSTRING_PTR(data), RSTRING_LEN(data));
+#endif
         result = rb_funcall2(marsh, rb_intern("load"), 1, &data);
     } else {
         result = fileIntRead(0, 0, port);
@@ -202,6 +263,9 @@ RB_METHOD(kernelSaveData) {
     
     rb_get_args(argc, argv, "oS", &obj, &filename RB_ARG_END);
     
+#ifdef __3DS__
+    mapFiles.forget(StringValueCStr(filename));
+#endif
     VALUE file = rb_file_open_str(filename, "wb");
     
     VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));

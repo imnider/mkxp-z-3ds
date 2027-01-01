@@ -248,6 +248,9 @@ struct BitmapPrivate
     /* mkxp-z-3ds: instead of megaSurface, until something changes the bitmap (ownMega) */
     std::shared_ptr<const PackedImage> packed;
 
+    /* The image this bitmap's texture was loaded from, while nothing changed the bitmap */
+    std::weak_ptr<const PackedImage> origin;
+
     /* Parts of a large bitmap that sprites show, as textures of that size. Sprites that show the same
      * part share it, and the last ones are kept: attack animations show a few cells of a sheet on up to
      * 60 sprites. Without this each sprite takes a texture of up to 1024x1024 (4 MB). */
@@ -609,6 +612,7 @@ struct BitmapPrivate
         }
 #ifdef __3DS__
         clearParts();
+        origin.reset();
 #endif
         
         self->modified();
@@ -946,6 +950,7 @@ Bitmap::Bitmap(const char *filename)
             if (handler.sink.used) {
                 p = new BitmapPrivate(this);
                 p->gl = handler.sink.tex;
+                if (handler.packed->complete()) p->origin = handler.packed;
                 p->addTaintedArea(rect());
                 return;
             }
@@ -1381,6 +1386,7 @@ void Bitmap::initFromPacked(std::shared_ptr<const PackedImage> image, Bitmap *hi
             p->gl.selfHires = &p->selfHires->getGLTypes();
         TEX::bind(p->gl.tex);
         gl3dsUploadPacked(*image);
+        if (!hiresBitmap) p->origin = image;
         p->addTaintedArea(rect());
         return;
     }
@@ -1401,6 +1407,12 @@ std::shared_ptr<const PackedImage> Bitmap::packedImage() const
 {
     guardDisposed();
     return p->packed;
+}
+
+std::shared_ptr<const PackedImage> Bitmap::sourceImage() const
+{
+    guardDisposed();
+    return p->packed ? p->packed : p->origin.lock();
 }
 #endif
 
