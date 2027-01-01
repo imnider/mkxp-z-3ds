@@ -22,6 +22,8 @@
 #include <array>
 #include <list>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include "bitmap.h"
 
 #include <SDL.h>
@@ -3268,7 +3270,7 @@ void Bitmap::saveToFile(const char *filename)
     imageStore.clearRecent();
     imageStore.known.clear();
     p->ownMega();
-    shState->fileSystem().forgetListings();
+    shState->fileSystem().forgetListing(filename);
 #endif
     
     if (hasHires()) {
@@ -3690,6 +3692,57 @@ static inline void blendText(SDL_Surface *txtSrf, const SDL_Rect &inRect, const 
     }
 }
 
+#ifdef __3DS__
+/* mkxp-z-3ds: games write messages letter by letter, and each letter four times for its shadow. Drawing
+ * a text and sending it to the GPU takes 0.5 ms, so keep the last ones as textures. */
+struct TextCache
+{
+    struct Entry
+    {
+        std::shared_ptr<Bitmap> image;
+        size_t bytes;
+        std::list<std::string>::iterator use;
+    };
+    static const size_t MAX_BYTES = 1024 * 1024;
+
+    std::unordered_map<std::string, Entry> entries;
+    std::list<std::string> order; /* last used first */
+    size_t bytes = 0;
+
+    void remove(const std::string &key)
+    {
+        auto it = entries.find(key);
+        bytes -= it->second.bytes;
+        order.erase(it->second.use);
+        entries.erase(it);
+    }
+
+    std::shared_ptr<Bitmap> get(const std::string &key)
+    {
+        auto it = entries.find(key);
+        if (it == entries.end())
+            return nullptr;
+        if (it->second.image->isDisposed()) /* the game was restarted */
+        {
+            remove(std::string(key));
+            return nullptr;
+        }
+        order.splice(order.begin(), order, it->second.use);
+        return it->second.image;
+    }
+
+    void put(const std::string &key, const std::shared_ptr<Bitmap> &image)
+    {
+        const size_t size = (size_t)findNextPow2(image->width()) * findNextPow2(image->height()) * 4;
+        while (!order.empty() && bytes + size > MAX_BYTES)
+            remove(std::string(order.back()));
+        order.push_front(key);
+        entries[key] = Entry{image, size, order.begin()};
+        bytes += size;
+    }
+};
+#endif
+
 void Bitmap::drawText(const IntRect &rect, const char *str, int align)
 {
     guardDisposed();
@@ -3848,7 +3901,25 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
         }
     }
     
+#ifdef __3DS__
+    /* Never destroyed: its bitmaps must not outlive the renderer at exit */
+    static TextCache &cache = *new TextCache;
+    std::string cacheKey;
+    std::shared_ptr<Bitmap> cached;
+    if (!scaledOutlineSize && !p->megaSurface && !p->packed && !p->selfLores && alignmentWidth <= 256)
+    {
+        char head[64];
+        snprintf(head, sizeof(head), "%p %d %d%d %08lx|", (void *)sdlFont, TTF_GetFontStyle(sdlFont),
+                 p->font->isSolid(), p->font->getShadow(),
+                 (unsigned long)((uint32_t)c.r << 24 | c.g << 16 | c.b << 8 | c.a));
+        cacheKey = std::string(head) + str;
+        cached = cache.get(cacheKey);
+    }
+    SDL_Surface *txtSurf = nullptr;
+    if (!cached) {
+#else
     SDL_Surface *txtSurf;
+#endif
     
     if (p->font->isSolid())
         txtSurf = TTF_RenderUTF8_Solid(sdlFont, str, c);
@@ -3870,6 +3941,15 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
 
         applyShadow(txtSurf, *p->format, c, scaledShadowSize);
     }
+#ifdef __3DS__
+    if (!cacheKey.empty())
+    {
+        cached = std::make_shared<Bitmap>(txtSurf, nullptr, false);
+        txtSurf = nullptr;
+        cache.put(cacheKey, cached);
+    }
+    }
+#endif
     
     int alignX = rect.x;
     
@@ -3950,17 +4030,30 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
         txtSurf = outline;
     }
     
+#ifdef __3DS__
+    const int textW = txtSurf ? txtSurf->w : cached->width();
+    const int textH = txtSurf ? txtSurf->h : cached->height();
+#else
+    const int textW = txtSurf->w, textH = txtSurf->h;
+#endif
     IntRect destRect(alignX, alignY,
-                    std::min(rect.w, (int)(txtSurf->w * squeeze)),
-                    std::min(rect.h, txtSurf->h));
+                    std::min(rect.w, (int)(textW * squeeze)),
+                    std::min(rect.h, textH));
     
     destRect.w = std::min(destRect.w, width() - destRect.x);
     destRect.h = std::min(destRect.h, height() - destRect.y);
     
     IntRect sourceRect(scaledOutlineSize, scaledOutlineSize, destRect.w / squeeze, destRect.h);
     
-    Bitmap txtBitmap(txtSurf, nullptr, true);
     bool smooth = squeeze != 1.0f;
+#ifdef __3DS__
+    if (cached)
+    {
+        stretchBlt(destRect, *cached, sourceRect, 255, smooth);
+        return;
+    }
+#endif
+    Bitmap txtBitmap(txtSurf, nullptr, true);
     stretchBlt(destRect, txtBitmap, sourceRect, 255, smooth);
 }
 

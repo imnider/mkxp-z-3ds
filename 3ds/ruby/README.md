@@ -49,6 +49,7 @@ calls `RUBY_INIT_STACK`: with main()'s stack, give it a large stack
 | 0004 coroutine/arm32 | save d8–d15 in Fiber switches (hard-float AAPCS) |
 | 0005 cont | fiber pool starts with 2 stacks instead of 8 (zeroed heap memory: ~0.65 instead of ~2.6 MB at boot); if allocating 2 fails there is no smaller fallback |
 | 0006 compile | `IS_INSN_ID`, branch jump threading and `optimize_checktype` check the element type first: with devkitARM's short enums `insn_id` is one byte, and on an ADJUST element `INSN_OF()` read the low byte of its label pointer, which matched `jump` for some heap addresses and crashed the peephole optimizer while large scripts compiled (depends on heap addresses; rmxp3ds engine check `compile_next_loops`) |
+| 0007 gc | full collections advance in small steps, also once per frame (`rb_gc_portal_frame_step`) |
 
 ## Shim (`shim/`)
 POSIX pieces newlib/libctru lack: `<sys/mman.h>` with anonymous `mmap` on `memalign` (Fiber

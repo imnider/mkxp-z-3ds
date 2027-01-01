@@ -1,0 +1,139 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+gc.c: spread full collections over many frames. Ruby can mark in steps, but with few free slots it
+ends up finishing in one go (half a second here). Smaller steps, a little heap growth while marking,
+and rb_gc_portal_frame_step(), which the engine calls once per frame.
+
+--- a/gc.c
++++ b/gc.c
+@@ -5649,6 +5649,9 @@
+ {
+     struct heap_page *sweep_page = heap->sweeping_page;
+     int unlink_limit = 3;
++#ifdef __3DS__
++    int swept_pages = 0;
++#endif
+ 
+ #if GC_ENABLE_INCREMENTAL_MARK
+     int swept_slots = 0;
+@@ -5718,6 +5721,10 @@
+ 	else {
+ 	    sweep_page->free_next = NULL;
+ 	}
++#ifdef __3DS__
++        /* Nearly full pages give few free slots: don't sweep hundreds of them at once */
++        if (++swept_pages >= 16 && heap->free_pages) break;
++#endif
+     } while ((sweep_page = heap->sweeping_page));
+ 
+     if (!heap->sweeping_page) {
+@@ -7837,6 +7844,15 @@
+ 
+ /* marks */
+ 
++#ifdef __3DS__
++/* A full mark takes this CPU half a second, and the heap is mostly live objects, so there are too few
++ * pooled pages to spread it over. Keep each step small, and let the heap grow a little instead of
++ * finishing in one go. rb_gc_portal_frame_step() advances it once per frame as well. */
++#define PORTAL_GC_STEP_SLOTS 3000
++#define PORTAL_GC_EXTRA_PAGES 128 /* 16 KiB each */
++static int portal_gc_extra_pages;
++#endif
++
+ static void
+ gc_marks_start(rb_objspace_t *objspace, int full_mark)
+ {
+@@ -7853,6 +7869,10 @@
+                        "objspace->rincgc.step_slots: %"PRIdSIZE", \n",
+                        objspace->marked_slots, objspace->rincgc.pooled_slots, objspace->rincgc.step_slots);
+ #endif
++#ifdef __3DS__
++        if (objspace->rincgc.step_slots > PORTAL_GC_STEP_SLOTS) objspace->rincgc.step_slots = PORTAL_GC_STEP_SLOTS;
++        portal_gc_extra_pages = PORTAL_GC_EXTRA_PAGES;
++#endif
+ 	objspace->flags.during_minor_gc = FALSE;
+         if (ruby_enable_autocompact) {
+             objspace->flags.during_compacting |= TRUE;
+@@ -8152,6 +8172,16 @@
+         slots = heap->free_pages->free_slots;
+         from = "incremented-pages";
+     }
++#ifdef __3DS__
++    else if (portal_gc_extra_pages > 0) {
++        portal_gc_extra_pages--;
++        size_pool_allocatable_pages_set(objspace, size_pool, 1);
++        if (heap_increment(objspace, size_pool, heap)) {
++            slots = heap->free_pages->free_slots;
++            from = "extra-pages";
++        }
++    }
++#endif
+ 
+     if (slots > 0) {
+         gc_report(2, objspace, "gc_marks_continue: provide %d slots from %s.\n",
+@@ -9268,6 +9298,38 @@
+     }
+ }
+ 
++#ifdef __3DS__
++/* Advances a collection in progress for about budget_us microseconds. Call it with the GVL. */
++void
++rb_gc_portal_frame_step(unsigned int budget_us)
++{
++    rb_objspace_t *objspace = &rb_objspace;
++    struct timespec start, now;
++    unsigned int lock_lev;
++
++    if (dont_gc_val() || during_gc) return;
++    if (!is_incremental_marking(objspace) && !is_lazy_sweeping(objspace)) return;
++
++    clock_gettime(CLOCK_MONOTONIC, &start);
++    gc_enter(objspace, is_incremental_marking(objspace) ? gc_enter_event_mark_continue : gc_enter_event_sweep_continue, &lock_lev);
++    do {
++        if (is_incremental_marking(objspace)) {
++            gc_marks_step(objspace, 300);
++        }
++        else if (is_lazy_sweeping(objspace)) {
++            for (int i = 0; i < SIZE_POOL_COUNT; i++) {
++                gc_sweep_step(objspace, &size_pools[i], SIZE_POOL_EDEN_HEAP(&size_pools[i]));
++            }
++        }
++        else {
++            break;
++        }
++        clock_gettime(CLOCK_MONOTONIC, &now);
++    } while ((now.tv_sec - start.tv_sec) * 1000000L + (now.tv_nsec - start.tv_nsec) / 1000 < (long)budget_us);
++    gc_exit(objspace, gc_enter_event_sweep_continue, &lock_lev);
++}
++#endif
++
+ static VALUE
+ gc_start_internal(rb_execution_context_t *ec, VALUE self, VALUE full_mark, VALUE immediate_mark, VALUE immediate_sweep, VALUE compact)
+ {
+@@ -9293,6 +9355,13 @@
+         if (!RTEST(full_mark))       reason &= ~GPR_FLAG_FULL_MARK;
+         if (!RTEST(immediate_mark))  reason &= ~GPR_FLAG_IMMEDIATE_MARK;
+         if (!RTEST(immediate_sweep)) reason &= ~GPR_FLAG_IMMEDIATE_SWEEP;
++#ifdef __3DS__
++        /* Starting another one would first finish the current one in one go */
++        if (!RTEST(immediate_mark) && !RTEST(immediate_sweep) &&
++            (is_incremental_marking(objspace) || is_lazy_sweeping(objspace))) {
++            return Qnil;
++        }
++#endif
+     }
+ 
+     garbage_collect(objspace, reason);
+@@ -11317,6 +11386,13 @@
+ #endif
+     }
+ 
++#ifdef __3DS__
++    /* A collection is already advancing in small steps: give it time before finishing it in one go */
++    if (type == MEMOP_TYPE_MALLOC && malloc_increase < malloc_limit * 2 &&
++        (is_incremental_marking(objspace) || is_lazy_sweeping(objspace))) {
++        type = MEMOP_TYPE_REALLOC;
++    }
++#endif
+     if (type == MEMOP_TYPE_MALLOC) {
+       retry:
+ 	if (malloc_increase > malloc_limit && ruby_native_thread_p() && !dont_gc_val()) {

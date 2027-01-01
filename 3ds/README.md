@@ -102,7 +102,8 @@ involved.
     (upstream needs both non-zero and otherwise loops the whole file; the rmxp3ds converter
     writes it for rendered MIDI so the reverb tail stays outside the loop), and `LOOPSTART`
     alone loops from there to the end of the file.
-  - Not yet: SE decoding runs on the Ruby thread at the first play of a sound (cached after).
+  - Songs are opened and sound effects decoded on a loader thread, below the audio thread on the same
+    core. A missing file is noted in the log instead of raising an error.
 - **Native Essentials map renderer** (`display/tilerenderer.{h,cpp}`, Ruby class
   `PortalXPTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
   `TilemapRenderer`. The rmxp3ds patch `patches/essentials-v21/tilemap_renderer.rb` (preload

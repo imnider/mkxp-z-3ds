@@ -37,6 +37,9 @@
 #include <strings.h>
 #endif
 
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 #include <algorithm>
 #include <stack>
 #include <stdio.h>
@@ -295,6 +298,8 @@ struct FileSystemPrivate {
    * lower case directory -> file names, sorted without case. */
   BoostHash<std::string, std::vector<std::string>> listings;
   SDL_mutex *listingsLock = SDL_CreateMutex(); /* audio opens files on other threads */
+  Thread lister = nullptr; /* lists the asset folders while the game starts */
+  volatile bool listerQuit = false;
 #endif
 };
 
@@ -335,6 +340,13 @@ FileSystem::FileSystem(const char *argv0, bool allowSymlinks) {
 }
 
 FileSystem::~FileSystem() {
+#ifdef __3DS__
+  if (p->lister) {
+    p->listerQuit = true;
+    threadJoin(p->lister, U64_MAX);
+    threadFree(p->lister);
+  }
+#endif
   delete p;
 
   if (PHYSFS_deinit() == 0)
@@ -663,7 +675,9 @@ static std::vector<std::string> findInListing(FileSystemPrivate *p, const char *
       if (last == '.' || last == '\0')
         found.push_back(*it);
     }
-    if (!found.empty() || fresh)
+    /* The game does not add files to these while it plays, and listing one takes up to half a second */
+    const bool assets = key.compare(0, 8, "graphics") == 0 || key.compare(0, 5, "audio") == 0;
+    if (!found.empty() || fresh || assets)
       break;
     fresh = true;
   }
@@ -707,9 +721,46 @@ FileSystem::Existence FileSystem::assetExists(const char *filename) {
   return present ? PRESENT : MISSING;
 }
 
-void FileSystem::forgetListings() {
+/* Large folders take up to half a second to list: do it before the game asks for a file in them */
+static void listFolders(FileSystemPrivate *p, const std::string &dir) {
+  std::vector<std::string> names;
+  PHYSFS_enumerate(dir.c_str(), listingCB, &names);
+  std::sort(names.begin(), names.end(), lessNoCase);
+  std::string key = dir;
+  strTolower(key);
   SDL_LockMutex(p->listingsLock);
-  p->listings.clear();
+  if (!p->listings.contains(key)) p->listings[key] = names;
+  SDL_UnlockMutex(p->listingsLock);
+
+  for (const std::string &name : names) {
+    if (p->listerQuit) return;
+    if (name.find('.') != std::string::npos) continue;
+    const std::string path = dir + "/" + name;
+    PHYSFS_Stat stat;
+    if (PHYSFS_stat(path.c_str(), &stat) && stat.filetype == PHYSFS_FILETYPE_DIRECTORY)
+      listFolders(p, path);
+  }
+}
+
+static void listerFun(void *arg) {
+  FileSystemPrivate *p = static_cast<FileSystemPrivate *>(arg);
+  listFolders(p, "Graphics");
+  listFolders(p, "Audio");
+}
+
+void FileSystem::listAssetsInBackground() {
+  /* Only on the free core of a New 3DS */
+  if (!p->lister)
+    p->lister = threadCreate(listerFun, p, 64 * 1024, 0x3E, 2, false);
+}
+
+void FileSystem::forgetListing(const char *filename) {
+  std::string key = normalize(filename, false, false);
+  size_t slash = key.rfind('/');
+  key.resize(slash == std::string::npos ? 0 : slash);
+  strTolower(key);
+  SDL_LockMutex(p->listingsLock);
+  p->listings.remove(key);
   SDL_UnlockMutex(p->listingsLock);
 }
 #endif
