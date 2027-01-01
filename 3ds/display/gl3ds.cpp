@@ -31,6 +31,7 @@
 #include "gl3ds.h"
 #include "packedimage.h"
 #include "frameprofile.h"
+#include "memory3ds.h"
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -386,12 +387,6 @@ bool compactLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	return false;
 }
 
-// What the heap can still give: free blocks and the part malloc has not claimed yet.
-size_t heapFree() {
-	const struct mallinfo mi = mallinfo();
-	return envGetHeapSize() - std::min<size_t>(envGetHeapSize(), mi.uordblks);
-}
-
 // Games keep many textures they are not showing: the map behind a battle, images they forgot to
 // dispose. Packs those not used for the longest time into the heap (about a quarter of the size, see
 // packedimage.h) until `want` bytes of linear memory are free. usable() brings one back when it is
@@ -406,7 +401,7 @@ void storeUnused(size_t want) {
 	}
 	std::sort(order.begin(), order.end(), [](const Tex *a, const Tex *b) { return a->lastUse < b->lastUse; });
 	for (Tex *t : order) {
-		if (linearSpaceFree() >= want || heapFree() < HEAP_RESERVE + t->tex.size) return;
+		if (linearSpaceFree() >= want || heapFreeBytes() < HEAP_RESERVE + t->tex.size) return;
 		try {
 			t->stored = PackedImage::fromPixels((const u32 *)t->tex.data, t->pw, t->ph, true);
 		} catch (const std::bad_alloc &) {
@@ -1662,7 +1657,7 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 	*linearKb = lin / 1024, *vramKb = vram / 1024, *count = n, *deadKb = dead / 1024;
 }
 
-size_t gl3dsHeapFree() { return heapFree(); }
+size_t gl3dsHeapFree() { return heapFreeBytes(); }
 
 void gl3dsUploadPacked(const PackedImage &image) {
 	gl3dsUploadBegin(image.width(), image.height());

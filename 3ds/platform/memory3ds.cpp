@@ -14,7 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "memory3ds.h"
+
 #include <algorithm>
+#include <atomic>
 #include <exception>
 
 extern "C" {
@@ -69,6 +72,13 @@ void *fromLinear(size_t size, size_t align) {
 	return p;
 }
 
+// Bytes of heap taken minus given back since the last mallinfo.
+std::atomic<int> change(0);
+void *taken(void *p) {
+	if (p) change.fetch_add((int)__real_malloc_usable_size(p), std::memory_order_relaxed);
+	return p;
+}
+
 void onTerminate() {
 	const char *what = "unknown";
 	try {
@@ -85,14 +95,31 @@ void onTerminate() {
 const std::terminate_handler previous = std::set_terminate(onTerminate);
 } // namespace
 
+// mallinfo goes through every free block: 10 ms on the console after a while of play, and loading an
+// image asks twice. Between two calls of it the changes are counted here. The C library takes some
+// memory without passing here, so the count is put right every RECOUNT_MS.
+size_t heapFreeBytes() {
+	static const u64 RECOUNT_MS = 2000;
+	static u64 at = 0;
+	static int inUse = 0;
+	const u64 now = osGetTime();
+	if (!at || now - at >= RECOUNT_MS) {
+		change.store(0, std::memory_order_relaxed);
+		inUse = (int)mallinfo().uordblks;
+		at = now;
+	}
+	const int total = (int)envGetHeapSize();
+	return (size_t)(total - std::max(0, std::min(total, inUse + change.load(std::memory_order_relaxed))));
+}
+
 extern "C" {
 void *__wrap_malloc(size_t size) {
-	void *p = __real_malloc(size);
+	void *p = taken(__real_malloc(size));
 	return p ? p : fromLinear(size, 16);
 }
 
 void *__wrap_calloc(size_t count, size_t size) {
-	void *p = __real_calloc(count, size);
+	void *p = taken(__real_calloc(count, size));
 	if (p || (size && count > SIZE_MAX / size)) return p;
 	p = fromLinear(count * size, 16);
 	if (p) memset(p, 0, count * size);
@@ -100,7 +127,7 @@ void *__wrap_calloc(size_t count, size_t size) {
 }
 
 void *__wrap_memalign(size_t align, size_t size) {
-	void *p = __real_memalign(align, size);
+	void *p = taken(__real_memalign(align, size));
 	return p ? p : fromLinear(size, align);
 }
 
@@ -114,7 +141,10 @@ int __wrap_posix_memalign(void **out, size_t align, size_t size) {
 void *__wrap_aligned_alloc(size_t align, size_t size) { return __wrap_memalign(align, size); }
 
 void __wrap_free(void *p) {
-	if (!isLinear(p)) return __real_free(p);
+	if (!isLinear(p)) {
+		if (p) change.fetch_sub((int)__real_malloc_usable_size(p), std::memory_order_relaxed);
+		return __real_free(p);
+	}
 	Guard guard;
 	__real_linearFree(p);
 }
@@ -132,8 +162,12 @@ void *__wrap_realloc(void *p, size_t size) {
 		return nullptr;
 	}
 	if (!isLinear(p)) {
-		void *same = __real_realloc(p, size);
-		if (same) return same;
+		const int before = (int)__real_malloc_usable_size(p);
+		void *same = taken(__real_realloc(p, size));
+		if (same) {
+			change.fetch_sub(before, std::memory_order_relaxed);
+			return same;
+		}
 	}
 	void *other = __wrap_malloc(size);
 	if (!other) return nullptr;

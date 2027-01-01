@@ -6,6 +6,7 @@
 #include "gl3ds.h"
 #include "packedimage.h"
 #include "audiotimes.h"
+#include "memory3ds.h"
 #include "midi/midisynth.h"
 #include <memory>
 
@@ -32,10 +33,12 @@ RB_METHOD(portalxpProfileRead) {
 	}
 	frames = 0;
 	/* memory now, in KiB: linear (textures, command buffers), VRAM, heap (malloc) */
+	const int counted = (int)heapFreeBytes();
 	struct mallinfo mi = mallinfo();
 	rb_hash_aset(h, rb_str_new_cstr("linear_free_kb"), UINT2NUM(linearSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("vram_free_kb"), UINT2NUM(vramSpaceFree() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_used_kb"), UINT2NUM((unsigned)mi.uordblks / 1024));
+	rb_hash_aset(h, rb_str_new_cstr("heap_count_error_kb"), INT2NUM(((int)(envGetHeapSize() - mi.uordblks) - counted) / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_total_kb"), UINT2NUM((unsigned)envGetHeapSize() / 1024));
 	rb_hash_aset(h, rb_str_new_cstr("heap_free_kb"), UINT2NUM((unsigned)mi.fordblks / 1024));
 	/* loading PNG files since the program started, in ms */
