@@ -84,7 +84,7 @@ involved.
 | `src/display/gl/gl-fun.cpp` | `display/gl3ds.cpp` | the GL function table (see above) |
 
 - **Native Essentials map renderer** (`display/tilerenderer.{h,cpp}`, Ruby class
-  `RMXP3DSTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
+  `PortalXPTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
   `TilemapRenderer`. The rmxp3ds patch `patches/essentials-v21/tilemap_renderer.rb` (preload
   script) keeps Essentials' interface and passes the maps on screen per frame. The atlas is made
   of 1024x1024 pages with 32x32 slots: tileset tiles are copied, and RMXP block autotiles are
@@ -123,9 +123,9 @@ involved.
   - `src/display/plane.cpp`: the tiled path (no `npot_repeat` on the 3DS) places tiles at the
     viewport's position and scrolls with its origin, as the `npot_repeat` path does.
   - `binding/binding-mri.cpp` `showExc`: the uncaught-error text also goes to `rgssErrorMsg`.
-  - `binding/binding-mri.cpp`: registers `RMXP3DSTileRenderer` (RGSS1 only) and `RMXP3DSProfile`.
+  - `binding/binding-mri.cpp`: registers `PortalXPTileRenderer` (RGSS1 only) and `PortalXPProfile`.
   - `src/display/graphics.cpp`: frame profile scopes around `composite`, the frame limiter, the
-    blit and `gl3dsPresent` (`display/frameprofile.{h,cpp}`; `RMXP3DSProfile.read` returns the
+    blit and `gl3dsPresent` (`display/frameprofile.{h,cpp}`; `PortalXPProfile.read` returns the
     per-frame averages in ms, plus gl3ds draw, vertex transform and upload time and the draw count).
   - `src/util/encoding.h`: well-formed UTF-8 text without NUL bytes (configs, `Game.ini` title,
     Ruby `String#to_utf8`) is taken as is
@@ -138,11 +138,11 @@ involved.
 
 ## Running
 - **Game directory:** `argv[1]` when given (3dslink, launcher arguments), otherwise the game
-  picker (`platform/gamepicker.cpp`) chooses it: every `sdmc:/rmxp3ds/games/<name>/` with a
-  `Game.ini` or `mkxp.json` (packages from rmxp3ds' converter) plus `sdmc:/rmxp3ds/game` if it
+  picker (`platform/gamepicker.cpp`) chooses it: every `sdmc:/portal-xp/games/<name>/` with a
+  `Game.ini` or `mkxp.json` (packages from rmxp3ds' converter) plus `sdmc:/portal-xp/game` if it
   has one of them (kits and tests). One game starts directly; several are listed on the bottom screen
   (D-pad selects, A starts, START exits; the last choice is kept in
-  `sdmc:/rmxp3ds/last-game.txt`). `mkxp.json` and `Game.ini` are read from the game directory,
+  `sdmc:/portal-xp/last-game.txt`). `mkxp.json` and `Game.ini` are read from the game directory,
   as upstream does. For
   tests, `"customScript": "file.rb"` in `mkxp.json` runs a single script instead of
   `Data/Scripts.rxdata`.
@@ -161,7 +161,7 @@ involved.
   These are mkxp-z's default controller bindings.
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
-    `sdmc:/rmxp3ds/mkxp-stderr.txt`. The shutdown writes one `exit: <step>` line per step (flushed),
+    `sdmc:/portal-xp/mkxp-stderr.txt`. The shutdown writes one `exit: <step>` line per step (flushed),
     ending with `exit: clean shutdown` after `C3D_Fini` (`gl3dsShutdown`) and `gfxExit`. When the
     system closes the app (HOME Menu, power button), draws and presents stop at once
     (`gl3dsCloseRequested`), and `gl3dsShutdown` waits at most 2 s for the GPU before `C3D_Fini`:
@@ -173,7 +173,7 @@ involved.
     blocking box needs the renderer.
   - When the game ends with an error (initialisation error, uncaught Ruby exception: hook in
     `showExc`), the message stays on the bottom screen until START is pressed. With
-    `sdmc:/rmxp3ds/test/autoexit` it exits after 3 s. If the RGSS thread does not stop within
+    `sdmc:/portal-xp/test/autoexit` it exits after 3 s. If the RGSS thread does not stop within
     10 s, the app shows that and ends the process without tearing down state the thread still
     uses.
 - **HOME menu and sleep mode** are handled by APT on the main thread. citro3d's own APT hook

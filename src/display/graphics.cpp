@@ -1077,8 +1077,8 @@ struct GraphicsPrivate {
 private:
     template <typename... Args> void swapGLBufferImpl(const Vec2i &screenSize, TEXFBO &source, int scaleIsSpecial, Args... args) {
 #ifdef __3DS__ // mkxp-z-3ds: frame profile (blit: from here to gl3dsPresent)
-        { Rmxp3dsProfileScope prof(RP_LIMITER); fpsLimiter.delay(); }
-        uint64_t blitStart = rmxp3dsProfileTicks();
+        { PortalXPProfileScope prof(RP_LIMITER); fpsLimiter.delay(); }
+        uint64_t blitStart = portalxpProfileTicks();
 #else
         fpsLimiter.delay();
 #endif
@@ -1094,13 +1094,13 @@ private:
             FBO::clear();
             metaBlitBufferFlippedScaled(args...);
 #ifdef __3DS__ // mkxp-z-3ds: the top screen instead of an SDL window
-            rmxp3dsProfileAdd(RP_BLIT, rmxp3dsProfileTicks() - blitStart);
+            portalxpProfileAdd(RP_BLIT, portalxpProfileTicks() - blitStart);
             {
-                Rmxp3dsProfileScope prof(RP_PRESENT);
+                PortalXPProfileScope prof(RP_PRESENT);
                 gl3dsPresent();
             }
-            blitStart = rmxp3dsProfileTicks();
-            rmxp3dsProfileFrame();
+            blitStart = portalxpProfileTicks();
+            portalxpProfileFrame();
 #else
             SDL_GL_SwapWindow(threadData->window);
 #endif
@@ -1160,7 +1160,7 @@ public:
     
     void redrawScreen() {
 #ifdef __3DS__ // mkxp-z-3ds: frame profile
-        { Rmxp3dsProfileScope prof(RP_COMPOSITE); screen.composite(); }
+        { PortalXPProfileScope prof(RP_COMPOSITE); screen.composite(); }
 #else
         screen.composite();
 #endif

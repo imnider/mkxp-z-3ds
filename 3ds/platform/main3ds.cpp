@@ -9,10 +9,10 @@
 //   overflow check. It runs one priority level below the main thread on the same core, so input
 //   is read as soon as a vertical blank arrives.
 // - The game directory is argv[1] if given (3dslink / homebrew launcher arguments), otherwise
-//   chosen by the game picker (gamepicker.h: sdmc:/rmxp3ds/games/<name>/ and
-//   sdmc:/rmxp3ds/game). Config (mkxp.json) and Game.ini are read from there, as upstream.
+//   chosen by the game picker (gamepicker.h: sdmc:/portal-xp/games/<name>/ and
+//   sdmc:/portal-xp/game). Config (mkxp.json) and Game.ini are read from there, as upstream.
 // - No window, OpenGL context or OpenAL device: the GL function table is the 3DS one (gl3ds.cpp).
-// - stderr goes to sdmc:/rmxp3ds/mkxp-stderr.txt (Ruby errors, Debug() output).
+// - stderr goes to sdmc:/portal-xp/mkxp-stderr.txt (Ruby errors, Debug() output).
 #define SDL_MAIN_HANDLED // our own main(); SDL_main.h would rename it
 #include <3ds.h>
 #include <SDL.h>
@@ -46,7 +46,7 @@ u32 __stacksize__ = 256 * 1024;
 
 namespace {
 const size_t RGSS_STACK_SIZE = 1024 * 1024;
-const char *const STDERR_FILE = "sdmc:/rmxp3ds/mkxp-stderr.txt";
+const char *const STDERR_FILE = "sdmc:/portal-xp/mkxp-stderr.txt";
 
 const s64 EXIT_WATCHDOG_S = 8;
 const char *volatile exitStage = "running";
@@ -84,22 +84,22 @@ void rgssThreadFun(void *userdata) {
 		return;
 	}
 	scriptBinding->execute();
-	rmxp3dsExitStep("scripts ended");
+	portalxpExitStep("scripts ended");
 	threadData->rqTermAck.set();
 	SharedState::finiInstance();
-	rmxp3dsExitStep("shared state finished");
+	portalxpExitStep("shared state finished");
 }
 } // namespace
 
-void rmxp3dsExitStep(const char *step) {
+void portalxpExitStep(const char *step) {
 	exitStage = step;
 	fprintf(stderr, "exit: %s\n", step);
 	fflush(stderr);
 }
 
-void rmxp3dsCloseRequested() {
+void portalxpCloseRequested() {
 	if (watchdogStarted) return;
-	rmxp3dsExitStep("close requested by the system");
+	portalxpExitStep("close requested by the system");
 	startWatchdog();
 }
 
@@ -108,7 +108,7 @@ int main(int argc, char *argv[]) {
 	gfxInitDefault();
 	PrintConsole bottom;
 	consoleInit(GFX_BOTTOM, &bottom);
-	mkdir("sdmc:/rmxp3ds", 0777);
+	mkdir("sdmc:/portal-xp", 0777);
 	// Always the SD card, never the 3dslink host: libctru's connect blocks, so a PC that does not
 	// answer left the console on a black screen that ignored HOME.
 	if (freopen(STDERR_FILE, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
@@ -119,7 +119,7 @@ int main(int argc, char *argv[]) {
 	std::string error;
 	std::string argv0; // outlives the RGSS thread (stuck case: until the process ends)
 	std::string gameDirStr =
-	    (argc > 1 && argv[1] && argv[1][0]) ? std::string(argv[1]) : rmxp3dsPickGame(error);
+	    (argc > 1 && argv[1] && argv[1][0]) ? std::string(argv[1]) : portalxpPickGame(error);
 	const char *gameDir = gameDirStr.c_str();
 	if (gameDirStr.empty() && error.empty()) left = true;
 	if (!left && error.empty()) printf("mkxp-z-3ds %s\ngame: %s\n", MKXPZ_VERSION, gameDir);
@@ -171,12 +171,12 @@ int main(int argc, char *argv[]) {
 			} else {
 				eventThread->process(*rtData);
 				rtData->rqTerm.set();
-				rmxp3dsExitStep("waiting for the RGSS thread");
+				portalxpExitStep("waiting for the RGSS thread");
 				// Wait up to 10 s for the RGSS thread to acknowledge (as upstream).
 				for (int i = 0; i < 1000 && !rtData->rqTermAck; ++i) svcSleepThread(10 * 1000 * 1000LL);
 				if (rtData->rqTermAck) {
 					threadJoin(rgss, U64_MAX);
-					rmxp3dsExitStep("RGSS thread joined");
+					portalxpExitStep("RGSS thread joined");
 					threadFree(rgss);
 				} else {
 					error = "the RGSS script seems to be stuck";
@@ -199,7 +199,7 @@ int main(int argc, char *argv[]) {
 	if (!error.empty()) {
 		fprintf(stderr, "mkxp-z-3ds: %s\n", error.c_str());
 		printf("\n%s\n\nPress START to exit.\n", error.c_str());
-		bool autoexit = access("sdmc:/rmxp3ds/test/autoexit", F_OK) == 0;
+		bool autoexit = access("sdmc:/portal-xp/test/autoexit", F_OK) == 0;
 		for (int frame = 0; aptMainLoop() && !(autoexit && frame > 180); ++frame) {
 			gl3dsAptResumed(); // releases rendering paused for HOME/sleep (nothing renders any more)
 			hidScanInput();
@@ -213,12 +213,12 @@ int main(int argc, char *argv[]) {
 	if (stuck) svcExitProcess();
 
 	startWatchdog(); // also when the game ended by itself: the teardown below must not hang
-	rmxp3dsExitStep("ending citro3d");
-	if (!gl3dsShutdown()) rmxp3dsExitStep("GPU still busy after 2 s: citro3d left as it is");
-	rmxp3dsExitStep("gfxExit");
+	portalxpExitStep("ending citro3d");
+	if (!gl3dsShutdown()) portalxpExitStep("GPU still busy after 2 s: citro3d left as it is");
+	portalxpExitStep("gfxExit");
 	gfxExit();
-	// The last line in sdmc:/rmxp3ds/mkxp-stderr.txt when the teardown finished (also when closed
+	// The last line in sdmc:/portal-xp/mkxp-stderr.txt when the teardown finished (also when closed
 	// from the HOME Menu). Otherwise the last "exit:" line names the step that did not finish.
-	rmxp3dsExitStep("clean shutdown");
+	portalxpExitStep("clean shutdown");
 	return status;
 }

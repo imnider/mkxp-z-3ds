@@ -1129,9 +1129,9 @@ void draw(GLsizei count, uintptr_t indexOffset, bool clearQuad = false, const fl
 	}
 	count -= count % 3;
 	verts.resize(count);
-	rmxp3dsProfileAdd(RP_GLDRAWS, 1);
+	portalxpProfileAdd(RP_GLDRAWS, 1);
 	{
-		Rmxp3dsProfileScope prof(RP_GLXFORM);
+		PortalXPProfileScope prof(RP_GLXFORM);
 		// each distinct vertex once (quads use 4 of every 6 indices), then gathered by index
 		const Xform x = makeXform(prog, va, screen, tex);
 		uint16_t lo = 0xffff, hi = 0;
@@ -1258,7 +1258,7 @@ void APIENTRY blendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
 }
 void APIENTRY blendEquation(GLenum e) { st.blendEq = e; }
 void APIENTRY drawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
-	Rmxp3dsProfileScope prof_(RP_GLDRAW); // frame profile (frameprofile.h)
+	PortalXPProfileScope prof_(RP_GLDRAW); // frame profile (frameprofile.h)
 	if (mode != GL_TRIANGLES || type != GL_UNSIGNED_SHORT) {
 		warnOnce("DrawElements: only GL_TRIANGLES with GL_UNSIGNED_SHORT");
 		return;
@@ -1320,7 +1320,7 @@ void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *d
 }
 
 void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum, const GLvoid *data) {
-	Rmxp3dsProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
+	PortalXPProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
 	Tex *t = texture(st.boundTex[st.activeUnit]);
 	if (!t) return;
 	// freed when the GPU is done with it; a texture in VRAM gets new linear memory (its content is
@@ -1349,7 +1349,7 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 }
 
 void APIENTRY texSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum, const GLvoid *data) {
-	Rmxp3dsProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
+	PortalXPProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
 	Tex *t = texture(st.boundTex[st.activeUnit]);
 	if (!t || !t->allocated || !data) return;
 	if (x < 0 || y < 0 || x + w > t->w || y + h > t->h) return;

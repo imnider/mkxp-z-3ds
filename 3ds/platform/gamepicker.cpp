@@ -12,9 +12,9 @@
 #include <vector>
 
 namespace {
-const char *const SINGLE_GAME_DIR = "sdmc:/rmxp3ds/game";
-const char *const GAMES_DIR = "sdmc:/rmxp3ds/games";
-const char *const LAST_GAME_FILE = "sdmc:/rmxp3ds/last-game.txt";
+const char *const SINGLE_GAME_DIR = "sdmc:/portal-xp/game";
+const char *const GAMES_DIR = "sdmc:/portal-xp/games";
+const char *const LAST_GAME_FILE = "sdmc:/portal-xp/last-game.txt";
 const int LIST_ROWS = 22;  // bottom console: 30 rows; header and footer take the rest
 const size_t LABEL_COLS = 36; // 40 columns minus the cursor and margins
 
@@ -78,10 +78,10 @@ std::vector<Game> findGames() {
 	}
 	std::sort(games.begin(), games.end(),
 	          [](const Game &a, const Game &b) { return strcasecmp(a.dir.c_str(), b.dir.c_str()) < 0; });
-	// The single-game directory (kits, rmxp3ds runtime checks: they all write mkxp.json there).
+	// The single-game directory (Portal XP engine checks: they all write mkxp.json there).
 	if (isGameDir(SINGLE_GAME_DIR)) {
 		std::string title = iniTitle(SINGLE_GAME_DIR);
-		games.push_back({SINGLE_GAME_DIR, (title.empty() ? std::string("game") : title) + " (rmxp3ds/game)"});
+		games.push_back({SINGLE_GAME_DIR, (title.empty() ? std::string("game") : title) + " (portal-xp/game)"});
 	}
 	return games;
 }
@@ -107,7 +107,7 @@ void writeLastGame(const std::string &dir) {
 // Draws the list with the cursor on `sel`, scrolled so that it is visible.
 void drawList(const std::vector<Game> &games, int sel) {
 	consoleClear();
-	printf("rmxp3ds: choose a game (%d)\n\n", (int)games.size());
+	printf("Portal XP: choose a game (%d)\n\n", (int)games.size());
 	int first = std::max(0, std::min(sel - LIST_ROWS / 2, (int)games.size() - LIST_ROWS));
 	int last = std::min((int)games.size(), first + LIST_ROWS);
 	for (int i = first; i < last; ++i) {
@@ -121,11 +121,11 @@ void drawList(const std::vector<Game> &games, int sel) {
 }
 } // namespace
 
-std::string rmxp3dsPickGame(std::string &error) {
+std::string portalxpPickGame(std::string &error) {
 	error.clear();
 	std::vector<Game> games = findGames();
 	if (games.empty()) {
-		error = "no game found.\nCopy a converted game to\nsdmc:/rmxp3ds/games/<name>/";
+		error = "no game found.\nCopy a converted game to\nsdmc:/portal-xp/games/<name>/";
 		return "";
 	}
 	if (games.size() == 1) return games[0].dir;

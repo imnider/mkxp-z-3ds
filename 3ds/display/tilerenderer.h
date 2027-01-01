@@ -15,8 +15,8 @@
  * ground 0, and 32*k+1 for prioritised tiles), created before the game's character sprites so
  * that tiles draw first on equal z; within an element layer 0, 1, 2 draw in that order.
  */
-#ifndef RMXP3DS_TILERENDERER_H
-#define RMXP3DS_TILERENDERER_H
+#ifndef PORTALXP_TILERENDERER_H
+#define PORTALXP_TILERENDERER_H
 
 #include "disposable.h"
 #include "util.h"
@@ -78,4 +78,4 @@ private:
 	const char *klassName() const { return "tile renderer"; }
 };
 
-#endif // RMXP3DS_TILERENDERER_H
+#endif // PORTALXP_TILERENDERER_H
