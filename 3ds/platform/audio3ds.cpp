@@ -13,11 +13,13 @@
 //   LOOPSTART=0 with LOOPLENGTH loops 0..LOOPLENGTH (upstream loops the whole file; the
 //   converter writes it for MIDI so the reverb tail stays outside the loop), and LOOPSTART
 //   alone loops from there to the end of the file.
-// - MIDI is not played on the 3DS: portal-xp-convert would have to render it to Ogg Vorbis on the PC. A file
+// - MIDI is played with a SoundFont 2 bank (midi/midisynth.h): the one of midiSoundFont in
+//   mkxp.json, else soundfont.sf2 of the game, else sdmc:/portal-xp/soundfont.sf2. A file
 //   in a format the runtime cannot play is skipped silently (one line on stderr); a missing file
 //   raises like upstream.
 // - Needs the DSP firmware sdmc:/3ds/dspfirm.cdc; without it the game runs silently.
 #include "audio.h"
+#include "audiotimes.h"
 
 #include <3ds.h>
 #include <SDL_rwops.h>
@@ -31,10 +33,14 @@
 #include <string>
 #include <vector>
 
+#include "config.h"
 #include "exception.h"
 #include "filesystem.h"
+#include "midi/midisynth.h"
 #include "sharedstate.h"
 #include "slowlog.h"
+
+AudioTimes audioTimes;
 
 namespace {
 
@@ -52,6 +58,9 @@ struct Decoder {
 	int channels = 2;
 	float rate = 44100;
 	int64_t loopStart = -1, loopEnd = -1; // frames (Vorbis LOOPSTART/LOOPLENGTH), -1: none
+	// A synthesizer: only the audio thread reads it, a short buffer at a time. The game waits for
+	// the lock while a buffer is made.
+	bool synth = false;
 	virtual ~Decoder() {}
 	// Reads up to `frames` interleaved 16-bit frames; returns the count, 0 at the end, < 0 on errors.
 	virtual long read(int16_t *out, long frames) = 0;
@@ -191,6 +200,58 @@ struct WavDecoder : Decoder {
 	int64_t tell() override { return pos; }
 };
 
+const int MIDI_RATE = 32728;  // the DSP's own rate: nothing to resample at pitch 100
+const int MIDI_FRAMES = 1024; // per wave buffer: 31 ms, 125 ms in the queue
+
+struct MidiDecoder : Decoder {
+	MidiSong *song = nullptr;
+
+	// Takes over ops.
+	static Decoder *open(SDL_RWops &ops) {
+		const u64 t = svcGetSystemTick();
+		std::vector<char> data;
+		const Sint64 size = SDL_RWsize(&ops);
+		if (size > 0 && size < (4 << 20)) data.resize((size_t)size);
+		const size_t got = data.empty() ? 0 : SDL_RWread(&ops, data.data(), 1, data.size());
+		SDL_RWclose(&ops);
+		std::vector<std::string> banks;
+		const std::string &own = shState->config().midi.soundFont;
+		if (!own.empty()) banks.push_back(own);
+		banks.push_back("soundfont.sf2");
+		banks.push_back("sdmc:/portal-xp/soundfont.sf2");
+		std::string error;
+		MidiSong *song = MidiSong::open(data.data(), got, banks, MIDI_RATE, error);
+		if (!song) {
+			fprintf(stderr, "audio: MIDI: %s\n", error.c_str());
+			return nullptr;
+		}
+		MidiDecoder *d = new MidiDecoder;
+		d->song = song;
+		d->synth = true;
+		d->rate = MIDI_RATE;
+		d->loopStart = song->loopStart;
+		d->loopEnd = song->length;
+		audioTimes.midiSongs++;
+		audioTimes.midiOpen += svcGetSystemTick() - t;
+		audioTimes.midiBytes = song->sampleBytes;
+		return d;
+	}
+	~MidiDecoder() { delete song; }
+
+	long read(int16_t *out, long frames) override {
+		const u64 t = svcGetSystemTick();
+		const long n = song->read(out, frames);
+		audioTimes.midiPlay += svcGetSystemTick() - t;
+		audioTimes.midiFrames += n;
+		return n;
+	}
+	bool seek(int64_t frame) override {
+		song->seek(frame);
+		return true;
+	}
+	int64_t tell() override { return song->tell(); }
+};
+
 // Opens the first file named `filename` (any extension, as upstream) that the runtime can play.
 struct DecoderOpener : FileSystem::OpenHandler {
 	Decoder *dec = nullptr;
@@ -202,6 +263,7 @@ struct DecoderOpener : FileSystem::OpenHandler {
 		SDL_RWseek(&ops, 0, RW_SEEK_SET);
 		if (!memcmp(sig, "OggS", 4)) dec = VorbisDecoder::open(ops);
 		else if (!memcmp(sig, "RIFF", 4)) dec = WavDecoder::open(ops);
+		else if (!memcmp(sig, "MThd", 4)) dec = MidiDecoder::open(ops);
 		else SDL_RWclose(&ops);
 		if (dec) return true;
 		skippedExt = ext ? ext : "?";
@@ -320,19 +382,20 @@ struct Stream {
 		paused = startPaused;
 		ndspChnSetPaused(ch, paused);
 		applyVolume();
-		fill();
+		if (!dec->synth) fill();
 	}
 
-	// Queues decoded audio into every free wave buffer.
+	// Queues decoded audio into every free wave buffer; one per call for a synthesizer.
 	void fill() {
 		if (!active || !dec) return;
+		const long frames = dec->synth ? MIDI_FRAMES : STREAM_FRAMES;
 		for (int i = 0; i < STREAM_BUFS && !ended; ++i) {
 			if (wb[i].status != NDSP_WBUF_FREE && wb[i].status != NDSP_WBUF_DONE) continue;
 			long got = 0;
 			bool rewound = false;
 			bufStart[i] = -1;
-			while (got < STREAM_FRAMES) {
-				long want = STREAM_FRAMES - got;
+			while (got < frames) {
+				long want = frames - got;
 				if (looped && dec->loopEnd > 0) want = (long)std::min<int64_t>(want, dec->loopEnd - dec->tell());
 				long n = want > 0 ? dec->read(data[i] + got * dec->channels, want) : 0;
 				if (n > 0) {
@@ -358,6 +421,7 @@ struct Stream {
 			bufOrder[i] = ++queued;
 			DSP_FlushDataCache(data[i], got * dec->channels * sizeof(int16_t));
 			ndspChnWaveBufAdd(ch, &wb[i]);
+			if (dec->synth) break;
 		}
 	}
 
