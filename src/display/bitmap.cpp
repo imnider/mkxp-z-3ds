@@ -617,20 +617,21 @@ struct BitmapPrivate
 
 #ifdef __3DS__
 /* mkxp-z-3ds: image files are kept packed (packedimage.h), by file name. Bitmaps over the texture size
- * (tilesets) share theirs while one of them is alive. Recently loaded smaller ones are kept too:
- * opening and decoding a file takes the 3DS from 50 to 300 ms, and games free an image only to load it
- * again a moment later (Essentials: the grass and dust animation on every step). Least recently used
- * out. Only the RGSS thread loads bitmaps. */
+ * (tilesets) share theirs while one of them is alive. Recently loaded ones are kept too: decoding a
+ * file takes the 3DS from 10 to 750 ms, and games free an image only to load it again a moment later
+ * (the tileset of a town after each house, everything in a battle). They go to linear memory, which
+ * usually has 10 to 25 MB free, and leave it when a texture needs the room (gl3ds allocLinear); in the
+ * heap only while it has plenty. Least recently used out. Only the RGSS thread loads bitmaps. */
 struct ImageStore
 {
-    typedef std::shared_ptr<const PackedImage> Image;
-    static const size_t MAX_BYTES = 4u << 20;
-    static const size_t MAX_IMAGE_BYTES = 1u << 20;
+    typedef std::shared_ptr<PackedImage> Image;
+    static const size_t MAX_BYTES = 12u << 20;
+    static const size_t MAX_IMAGE_BYTES = 6u << 20;
     static const size_t HEAP_RESERVE = 10u << 20;
+    static const size_t LINEAR_RESERVE = 10u << 20; // for textures, when an image is added
 
-    std::map<std::string, std::weak_ptr<const PackedImage>> known;
+    std::map<std::string, std::weak_ptr<PackedImage>> known;
     std::list<Image> recent; // most recent first
-    size_t bytes = 0;
 
     Image get(const std::string &name)
     {
@@ -653,20 +654,46 @@ struct ImageStore
                 if (it->second.expired()) it = known.erase(it);
                 else ++it;
         known[name] = image;
-        const size_t size = image->bytes();
-        if (isLarge(*image) || size > MAX_IMAGE_BYTES) return;
-        /* asked once: it goes through all free blocks of the heap */
+        if (image->bytes() > MAX_IMAGE_BYTES) return;
+        recent.push_front(image);
+
+        /* A large image stays where it is while the map uses it, and costs nothing here. Once only this
+         * list holds it, it moves like the others. */
+        size_t bytes = 0;
         const uint64_t t = svcGetSystemTick();
         size_t room = gl3dsHeapFree();
         PackedImage::times.memory += svcGetSystemTick() - t;
-        while (!recent.empty() && (bytes + size > MAX_BYTES || room < HEAP_RESERVE))
+        for (auto it = recent.begin(); it != recent.end();)
         {
-            room += recent.back()->bytes();
-            dropLast();
+            PackedImage &kept = **it;
+            const size_t size = kept.bytes();
+            if (isLarge(kept) && (it == recent.begin() || it->use_count() > 1))
+            {
+                ++it;
+                continue;
+            }
+            bool keep = bytes + size <= MAX_BYTES;
+            if (keep && !kept.inLinear())
+            {
+                if (kept.moveToLinear(LINEAR_RESERVE)) room += size;
+                else if (room < HEAP_RESERVE) keep = false;
+            }
+            if (keep)
+            {
+                bytes += size;
+                ++it;
+                continue;
+            }
+            if (!kept.inLinear()) room += size;
+            it = recent.erase(it);
         }
-        if (room < HEAP_RESERVE) return;
-        recent.push_front(image);
-        bytes += size;
+    }
+
+    /* Whether to pack an image that goes straight to a texture, to keep it */
+    static bool roomToKeep()
+    {
+        const size_t heap = gl3dsHeapFree();
+        return heap >= HEAP_RESERVE || (heap >= (4u << 20) && linearSpaceFree() >= LINEAR_RESERVE + (2u << 20));
     }
 
     static bool isLarge(const PackedImage &image)
@@ -674,17 +701,48 @@ struct ImageStore
         return image.width() > glState.caps.maxTexSize || image.height() > glState.caps.maxTexSize;
     }
 
-    void dropLast()
+    /* Frees the one not used for longest. False if there is none. */
+    bool dropLast()
     {
-        bytes -= recent.back()->bytes();
-        recent.pop_back();
+        for (auto it = recent.end(); it != recent.begin();)
+            if ((--it)->use_count() == 1)
+            {
+                recent.erase(it);
+                return true;
+            }
+        return false;
+    }
+
+    /* The name alone, in lower case: the game may have asked for it with another path or no extension */
+    static std::string plainName(const std::string &path)
+    {
+        const size_t slash = path.find_last_of("/\\");
+        std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+        name.resize(std::min(name.size(), name.rfind('.')));
+        for (char &c : name) c = tolower(c);
+        return name;
+    }
+
+    /* The file was written: what was read from it is old */
+    void forget(const std::string &written)
+    {
+        const std::string name = plainName(written);
+        for (auto it = known.begin(); it != known.end();)
+        {
+            if (plainName(it->first) != name)
+            {
+                ++it;
+                continue;
+            }
+            recent.remove(it->second.lock());
+            it = known.erase(it);
+        }
     }
 
     /* Frees what is kept only for speed */
     void clearRecent()
     {
         recent.clear();
-        bytes = 0;
     }
 };
 static ImageStore imageStore;
@@ -712,7 +770,7 @@ struct TextureSink : PackedImage::Sink
         used = true;
         /* once for each image: asking goes through all free blocks of the heap */
         const uint64_t t = svcGetSystemTick();
-        roomToKeep = gl3dsHeapFree() >= ImageStore::HEAP_RESERVE;
+        roomToKeep = ImageStore::roomToKeep();
         PackedImage::times.memory += svcGetSystemTick() - t;
         TEX::bind(tex.tex);
         gl3dsUploadBegin(width, height);
@@ -724,7 +782,7 @@ struct TextureSink : PackedImage::Sink
     }
     bool keep(size_t bytes) override
     {
-        return bytes <= ImageStore::MAX_IMAGE_BYTES && roomToKeep;
+        return bytes <= (2u << 20) && roomToKeep;
     }
     void release()
     {
@@ -737,7 +795,7 @@ struct TextureSink : PackedImage::Sink
 struct BitmapOpenHandler : FileSystem::OpenHandler
 {
 #ifdef __3DS__
-    std::shared_ptr<const PackedImage> packed;
+    std::shared_ptr<PackedImage> packed;
     TextureSink sink;
     bool direct = true;
 #endif
@@ -858,7 +916,10 @@ Bitmap::Bitmap(const char *filename)
 #ifdef __3DS__
         else if (handler.packed) {
             if (handler.packed->complete())
+            {
+                PackedImage::Timer timer(PackedImage::times.keep);
                 imageStore.put(filenameStd, handler.packed);
+            }
             if (handler.sink.used) {
                 p = new BitmapPrivate(this);
                 p->gl = handler.sink.tex;
@@ -3267,8 +3328,7 @@ void Bitmap::saveToFile(const char *filename)
     guardDisposed();
 
 #ifdef __3DS__
-    imageStore.clearRecent();
-    imageStore.known.clear();
+    imageStore.forget(filename);
     p->ownMega();
     shState->fileSystem().forgetListing(filename);
 #endif
@@ -4879,6 +4939,11 @@ int Bitmap::maxSize(){
 }
 
 #ifdef __3DS__
+bool Bitmap::freeOldestCached()
+{
+    return imageStore.dropLast();
+}
+
 void Bitmap::freeCaches()
 {
     imageStore.clearRecent();

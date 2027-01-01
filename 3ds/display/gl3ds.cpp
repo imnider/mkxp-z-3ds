@@ -416,13 +416,15 @@ void storeUnused(size_t want) {
 // Allocates a linear-memory texture. If memory is short: waits for the GPU (deferred deletions and
 // unfinished frames hold memory), drops cached images, puts away unused textures, closes gaps.
 bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
+	// malloc continues in linear memory when the heap is full: kept images must leave it some
+	while (linearSpaceFree() < (size_t)pw * ph * 4 + (4u << 20) && Bitmap::freeOldestCached()) {}
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	if (!st.deadTextures.empty() || !st.deadTargets.empty()) {
 		syncGpu();
 		if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	}
-	Bitmap::freeCaches(); // images kept in linear memory for speed
-	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
+	while (Bitmap::freeOldestCached()) // images kept in linear memory for speed
+		if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	syncGpu();
 	// some more than needed: a screen that opens asks for several textures in a row
 	storeUnused((size_t)pw * ph * 4 + (6u << 20));

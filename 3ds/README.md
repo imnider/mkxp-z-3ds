@@ -194,9 +194,9 @@ involved.
     is not in it makes the engine list the directory again.
   - `File.exist?` and `FileTest.exist?` answer from those listings for `Graphics/`, `Audio/`, `Fonts/`
     and `Game.rgss*`. A file that a script writes there with `File.open` is not noticed.
-  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 10 MiB of linear memory), and bitmaps of the same image over 1024 px
+  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 12 MiB, in linear memory while it has room), and bitmaps of the same image over 1024 px
     share it. Such images are packed while they load (`display/packedimage.h`): one byte per pixel and a
-    palette for every 32 rows, without changing colors, a quarter of the memory. Linear memory is 40 MB. Smaller images go
+    palette for every 32 rows, without changing colors, a quarter of the memory. `display/pngreader.h` reads the usual PNG files, and libpng the rest. Linear memory is 40 MB. Smaller images go
     straight to their texture while they are read, 32 rows at a time (`PackedImage::Sink`). When a texture does not fit, `gl3ds.cpp`
     packs unused ones into the heap (`storeUnused`) and moves the rest together (`compactLinear`). When an image does not fit in memory, unused bitmaps are collected and it is tried again.
 - **Logs and messages:**

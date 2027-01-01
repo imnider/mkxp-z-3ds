@@ -39,6 +39,7 @@
 
 #ifdef __3DS__
 #include <3ds.h>
+#include "packedimage.h"
 #endif
 #include <algorithm>
 #include <stack>
@@ -205,6 +206,9 @@ static int SDL_RWopsClose(SDL_RWops *ops) {
   if (!f)
     return -1;
 
+#ifdef __3DS__
+  PackedImage::Timer timer(PackedImage::times.close);
+#endif
   int result = PHYSFS_close(f);
   ops->hidden.unknown.data1 = 0;
 
@@ -619,7 +623,13 @@ openReadEnumCB(void *d, const char *dirpath, const char *filename) {
   if (data.pathTrans)
     fullPath = (*data.pathTrans)[fullPath].c_str();
 
+#ifdef __3DS__
+  const uint64_t openStart = svcGetSystemTick();
+#endif
   PHYSFS_File *phys = PHYSFS_openRead(fullPath);
+#ifdef __3DS__
+  PackedImage::times.open += svcGetSystemTick() - openStart;
+#endif
 
   if (!phys) {
     /* Failing to open this file here means there must

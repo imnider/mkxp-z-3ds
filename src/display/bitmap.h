@@ -264,6 +264,7 @@ public:
     void assumeRubyGC();
 #ifdef __3DS__
     /* mkxp-z-3ds: drops image data kept only for speed */
+    static bool freeOldestCached(); /* one of those kept for speed; false if none is left */
     static void freeCaches();
 #endif
 

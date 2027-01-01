@@ -47,6 +47,11 @@ RB_METHOD(portalxpProfileRead) {
 	rb_hash_aset(h, rb_str_new_cstr("png_images"), UINT2NUM(it.images));
 	rb_hash_aset(h, rb_str_new_cstr("png_read_ms"), rb_float_new(it.read / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_decode_ms"), rb_float_new(it.decode / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_open_ms"), rb_float_new(it.open / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_close_ms"), rb_float_new(it.close / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_begin_ms"), rb_float_new(it.begin / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_texture_ms"), rb_float_new(it.texture / perMs));
+	rb_hash_aset(h, rb_str_new_cstr("png_keep_ms"), rb_float_new(it.keep / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_upload_ms"), rb_float_new(it.upload / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_pack_ms"), rb_float_new(it.pack / perMs));
 	rb_hash_aset(h, rb_str_new_cstr("png_memory_ms"), rb_float_new(it.memory / perMs));
