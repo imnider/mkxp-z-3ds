@@ -114,6 +114,10 @@ involved.
     "Power Clear") gets it negated before SDL_ttf computes its metrics. FreeType takes it as is,
     so `text_size` reported 62.5 % of the line height and Essentials cut every line in half;
     Windows (RGSS) uses the OS/2 win metrics instead.
+  - `src/display/sprite.cpp`: bilinear scaling (`bitmapSmoothScaling[Down]` 1) also applies to
+    sprites with tone, colour, bush or opacity. Upstream falls back to nearest there and logs a
+    "BUG" line per draw, although bilinear is only a texture filter; the shader-based methods
+    still fall back.
   - Hires with a scaling factor below 1, which upstream does not handle:
     - `src/display/graphics.cpp` `ScreenScene`: the scene geometry stays in game coordinates
       (sprite and viewport culling, plane size); the ping-pong buffer size drives the GL
