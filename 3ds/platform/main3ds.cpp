@@ -12,13 +12,12 @@
 //   chosen by the game picker (gamepicker.h: sdmc:/rmxp3ds/games/<name>/ and
 //   sdmc:/rmxp3ds/game). Config (mkxp.json) and Game.ini are read from there, as upstream.
 // - No window, OpenGL context or OpenAL device: the GL function table is the 3DS one (gl3ds.cpp).
-// - Without 3dslink, stderr goes to sdmc:/rmxp3ds/mkxp-stderr.txt (Ruby errors, Debug() output).
+// - stderr goes to sdmc:/rmxp3ds/mkxp-stderr.txt (Ruby errors, Debug() output).
 #define SDL_MAIN_HANDLED // our own main(); SDL_main.h would rename it
 #include <3ds.h>
 #include <SDL.h>
 #include <SDL_image.h>
 #include <SDL_ttf.h>
-#include <malloc.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -46,20 +45,6 @@ u32 __stacksize__ = 256 * 1024;
 namespace {
 const size_t RGSS_STACK_SIZE = 1024 * 1024;
 const char *const STDERR_FILE = "sdmc:/rmxp3ds/mkxp-stderr.txt";
-const u32 SOC_BUFFER_SIZE = 0x100000;
-
-// Starts the 3dslink stderr redirection if the app was started by 3dslink. Returns the socket
-// buffer to free later, or nullptr.
-u32 *connect3dslink() {
-	if (__3dslink_host.s_addr == 0) return nullptr;
-	u32 *buf = (u32 *)memalign(0x1000, SOC_BUFFER_SIZE);
-	if (buf && R_SUCCEEDED(socInit(buf, SOC_BUFFER_SIZE))) {
-		link3dsStdioForDebug();
-		return buf;
-	}
-	free(buf);
-	return nullptr;
-}
 
 // RGSS thread: GL table, shared state (filesystem, graphics, input, audio, fonts), then the
 // script binding (Ruby). Errors before the scripts run end up in rgssErrorMsg.
@@ -86,8 +71,9 @@ int main(int argc, char *argv[]) {
 	PrintConsole bottom;
 	consoleInit(GFX_BOTTOM, &bottom);
 	mkdir("sdmc:/rmxp3ds", 0777);
-	u32 *socBuffer = connect3dslink();
-	if (!socBuffer && freopen(STDERR_FILE, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
+	// Always the SD card, never the 3dslink host: libctru's connect blocks, so a PC that does not
+	// answer left the console on a black screen that ignored HOME.
+	if (freopen(STDERR_FILE, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
 
 	int status = 0;
 	bool stuck = false;
@@ -186,10 +172,6 @@ int main(int argc, char *argv[]) {
 	// A stuck RGSS thread still uses everything below: end the process without tearing down.
 	if (stuck) svcExitProcess();
 
-	if (socBuffer) {
-		socExit();
-		free(socBuffer);
-	}
 	gfxExit();
 	return status;
 }

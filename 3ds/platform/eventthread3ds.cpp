@@ -105,7 +105,7 @@ bool EventThread::getShowCursor() const { return false; }
 bool EventThread::getControllerConnected() const { return true; }
 SDL_GameController *EventThread::controller() const { return nullptr; }
 
-// RGSS `print`/`msgbox`: logged to stderr (3dslink or the stderr file) and printed on the
+// RGSS `print`/`msgbox`: logged to stderr (the stderr file) and printed on the
 // bottom-screen console. Unlike upstream it does not block until dismissed: a blocking box needs the
 // renderer (PLAN §3.1 "Safety"). Uncaught Ruby errors also go to rgssErrorMsg (hook in
 // binding-mri.cpp showExc), which main() shows when the game has ended.
