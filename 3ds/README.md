@@ -199,6 +199,11 @@ involved.
     palette for every 32 rows, without changing colors, a quarter of the memory. `display/pngreader.h` reads the usual PNG files, and libpng the rest. Linear memory is 40 MB. Smaller images go
     straight to their texture while they are read, 32 rows at a time (`PackedImage::Sink`). When a texture does not fit, `gl3ds.cpp`
     packs unused ones into the heap (`storeUnused`) and moves the rest together (`compactLinear`). When an image does not fit in memory, unused bitmaps are collected and it is tried again.
+  - `platform/filecache.h`: the console needs 4 to 84 ms to open a file, more with more files in the folder. Files
+    of up to 512 KB in `Graphics/` and `Audio/` are copied to `sdmc:/portal-xp/cache/<game folder>.pak` the first
+    time the game uses them, and read from there afterwards. The list of the folder tells the size of the original: a
+    copy of another size is not used. A change that keeps the size is not noticed; deleting the cache is always safe.
+    Only on a New 3DS, and for games that are nothing but a folder (no `.rgssad`, no second path).
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
     `sdmc:/portal-xp/mkxp-stderr.txt` (the run before: `mkxp-stderr-previous.txt`). The shutdown writes one `exit: <step>` line per step (flushed),

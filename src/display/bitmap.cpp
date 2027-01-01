@@ -632,6 +632,9 @@ struct ImageStore
 
     std::map<std::string, std::weak_ptr<PackedImage>> known;
     std::list<Image> recent; // most recent first
+    /* How often each of those was asked for again. Such an image (grass, the player) is passed over
+     * that many times, halved each time, before it goes: a battle would push it out otherwise. */
+    std::map<const PackedImage *, unsigned> uses;
 
     Image get(const std::string &name)
     {
@@ -643,7 +646,11 @@ struct ImageStore
             return nullptr;
         }
         auto used = std::find(recent.begin(), recent.end(), image);
-        if (used != recent.end()) recent.splice(recent.begin(), recent, used);
+        if (used != recent.end()) {
+            recent.splice(recent.begin(), recent, used);
+            unsigned &n = uses[image.get()];
+            n = std::min(n + 1, 8u);
+        }
         return image;
     }
 
@@ -685,6 +692,7 @@ struct ImageStore
                 continue;
             }
             if (!kept.inLinear()) room += size;
+            uses.erase(it->get());
             it = recent.erase(it);
         }
     }
@@ -701,16 +709,28 @@ struct ImageStore
         return image.width() > glState.caps.maxTexSize || image.height() > glState.caps.maxTexSize;
     }
 
-    /* Frees the one not used for longest. False if there is none. */
+    /* Frees the one not used for longest, except those used often (see uses). False if there is none. */
     bool dropLast()
     {
-        for (auto it = recent.end(); it != recent.begin();)
-            if ((--it)->use_count() == 1)
+        for (;;)
+        {
+            bool passedOver = false;
+            for (auto it = recent.end(); it != recent.begin();)
             {
+                if ((--it)->use_count() != 1) continue;
+                auto n = uses.find(it->get());
+                if (n != uses.end() && n->second)
+                {
+                    n->second /= 2;
+                    passedOver = true;
+                    continue;
+                }
+                if (n != uses.end()) uses.erase(n);
                 recent.erase(it);
                 return true;
             }
-        return false;
+            if (!passedOver) return false;
+        }
     }
 
     /* The name alone, in lower case: the game may have asked for it with another path or no extension */
@@ -734,7 +754,9 @@ struct ImageStore
                 ++it;
                 continue;
             }
-            recent.remove(it->second.lock());
+            const Image old = it->second.lock();
+            uses.erase(old.get());
+            recent.remove(old);
             it = known.erase(it);
         }
     }
@@ -743,6 +765,7 @@ struct ImageStore
     void clearRecent()
     {
         recent.clear();
+        uses.clear();
     }
 };
 static ImageStore imageStore;
