@@ -146,6 +146,10 @@ struct SharedStatePrivate
 
 		if (config.pathCache)
 			fileSystem.createPathCache();
+#ifdef __3DS__
+		else
+			fileSystem.listAssetsInBackground();
+#endif
 
 		fileSystem.initFontSets(fontState);
 

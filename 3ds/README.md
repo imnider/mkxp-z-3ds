@@ -102,7 +102,8 @@ involved.
     (upstream needs both non-zero and otherwise loops the whole file; the rmxp3ds converter
     writes it for rendered MIDI so the reverb tail stays outside the loop), and `LOOPSTART`
     alone loops from there to the end of the file.
-  - Not yet: SE decoding runs on the Ruby thread at the first play of a sound (cached after).
+  - Songs are opened and sound effects decoded on a loader thread, below the audio thread on the same
+    core. A missing file is noted in the log instead of raising an error.
 - **Native Essentials map renderer** (`display/tilerenderer.{h,cpp}`, Ruby class
   `PortalXPTileRenderer`, rmxp3ds D17): draws Pokémon Essentials v21 maps instead of its Ruby
   `TilemapRenderer`. The rmxp3ds patch `patches/essentials-v21/tilemap_renderer.rb` (preload
@@ -193,9 +194,9 @@ involved.
     is not in it makes the engine list the directory again.
   - `File.exist?` and `FileTest.exist?` answer from those listings for `Graphics/`, `Audio/`, `Fonts/`
     and `Game.rgss*`. A file that a script writes there with `File.open` is not noticed.
-  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 10 MiB of linear memory), and bitmaps of the same image over 1024 px
+  - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 12 MiB, in linear memory while it has room), and bitmaps of the same image over 1024 px
     share it. Such images are packed while they load (`display/packedimage.h`): one byte per pixel and a
-    palette for every 32 rows, without changing colors, a quarter of the memory. Linear memory is 40 MB. Smaller images go
+    palette for every 32 rows, without changing colors, a quarter of the memory. `display/pngreader.h` reads the usual PNG files, and libpng the rest. Linear memory is 40 MB. Smaller images go
     straight to their texture while they are read, 32 rows at a time (`PackedImage::Sink`). When a texture does not fit, `gl3ds.cpp`
     packs unused ones into the heap (`storeUnused`) and moves the rest together (`compactLinear`). When an image does not fit in memory, unused bitmaps are collected and it is tried again.
 - **Logs and messages:**

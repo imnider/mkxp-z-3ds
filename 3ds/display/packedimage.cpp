@@ -2,6 +2,8 @@
 // packedimage.cpp: see packedimage.h.
 #include "packedimage.h"
 
+#include "pngreader.h"
+
 #include <3ds.h>
 #include <png.h>
 #include <stdio.h>
@@ -12,12 +14,15 @@
 #include <new>
 
 namespace {
-void readPng(png_structp png, png_bytep data, png_size_t size) {
-	SDL_RWops *ops = static_cast<SDL_RWops *>(png_get_io_ptr(png));
+size_t readFile(void *ops, void *data, size_t size) {
 	const uint64_t t = svcGetSystemTick();
-	const bool whole = SDL_RWread(ops, data, 1, size) == size;
+	const size_t got = SDL_RWread(static_cast<SDL_RWops *>(ops), data, 1, size);
 	PackedImage::times.read += svcGetSystemTick() - t;
-	if (!whole) png_error(png, "file ends too early");
+	return got;
+}
+
+void readPng(png_structp png, png_bytep data, png_size_t size) {
+	if (readFile(png_get_io_ptr(png), data, size) != size) png_error(png, "file ends too early");
 }
 
 void onError(png_structp png, png_const_charp message) {
@@ -37,6 +42,9 @@ const int PackedImage::STRIP;
 bool PackedImage::allowGaps = false;
 PackedImage::Times PackedImage::times;
 
+PackedImage::Timer::Timer(uint64_t &sum) : sum(sum), start(svcGetSystemTick()) {}
+PackedImage::Timer::~Timer() { sum += svcGetSystemTick() - start; }
+
 uint32_t *PackedImage::rowBuffer() {
 	static uint32_t buffer[1024 * STRIP];
 	return buffer;
@@ -46,11 +54,13 @@ PackedImage::Block &PackedImage::Block::operator=(Block &&o) noexcept {
 	std::swap(data, o.data);
 	std::swap(size, o.size);
 	std::swap(linear, o.linear);
+	std::swap(part, o.part);
 	return *this;
 }
 
 void PackedImage::Block::reset() {
-	if (linear) linearFree(data);
+	if (part) part = false;
+	else if (linear) linearFree(data);
 	else free(data);
 	data = nullptr;
 	size = 0;
@@ -115,6 +125,29 @@ PackedImage::Strip PackedImage::pack(const uint32_t *pixels, size_t count, bool 
 	return s;
 }
 
+bool PackedImage::moveToLinear(size_t reserve) {
+	if (whole.data) return true;
+	size_t total = 0;
+	for (const Strip &s : strips) total += (s.block.size + 15) & ~(size_t)15;
+	if (!total || linearSpaceFree() < total + reserve) return false;
+	whole.data = static_cast<uint8_t *>(linearAlloc(total));
+	if (!whole.data) return false;
+	whole.linear = true;
+	whole.size = total;
+	size_t at = 0;
+	for (Strip &s : strips) {
+		const size_t size = s.block.size;
+		if (!size) continue;
+		memcpy(whole.data + at, s.block.data, size);
+		s.block.reset();
+		s.block.data = whole.data + at;
+		s.block.size = size;
+		s.block.part = true;
+		at += (size + 15) & ~(size_t)15;
+	}
+	return true;
+}
+
 std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &error, Sink *sink) {
 	// signature, IHDR length and type, width, height, depth, color type, compression, filter, interlace
 	uint8_t head[29];
@@ -133,33 +166,52 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 	Block wide;
 	if (width > 1024) wide.allocate((size_t)width * STRIP * 4, true, false);
 	uint32_t *const rows = wide.data ? (uint32_t *)wide.data : rowBuffer();
-	png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &error, onError, onWarning);
+	// libpng only for the files that the faster reader leaves to it
+	PngReader reader(readFile, &ops);
+	const uint64_t begin = svcGetSystemTick(), readBefore = times.read;
+	const bool fast = reader.open();
+	if (!fast) SDL_RWseek(&ops, 0, RW_SEEK_SET);
+	png_structp png = fast ? nullptr : png_create_read_struct(PNG_LIBPNG_VER_STRING, &error, onError, onWarning);
 	png_infop info = png ? png_create_info_struct(png) : nullptr;
-	if (!info) {
+	if (!fast && !info) {
 		png_destroy_read_struct(&png, nullptr, nullptr);
 		error = "Out of memory";
 		return nullptr;
 	}
-	if (setjmp(png_jmpbuf(png))) {
-		png_destroy_read_struct(&png, &info, nullptr);
-		return nullptr;
+	if (!fast) {
+		if (setjmp(png_jmpbuf(png))) {
+			png_destroy_read_struct(&png, &info, nullptr);
+			return nullptr;
+		}
+		png_set_read_fn(png, &ops, readPng);
+		png_read_info(png, info);
+		png_set_expand(png);
+		png_set_strip_16(png);
+		png_set_gray_to_rgb(png);
+		png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+		png_read_update_info(png, info);
+		if (png_get_rowbytes(png, info) != (size_t)width * 4) png_error(png, "unexpected pixel format");
 	}
-	png_set_read_fn(png, &ops, readPng);
-	png_read_info(png, info);
-	png_set_expand(png);
-	png_set_strip_16(png);
-	png_set_gray_to_rgb(png);
-	png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
-	png_read_update_info(png, info);
-	if (png_get_rowbytes(png, info) != (size_t)width * 4) png_error(png, "unexpected pixel format");
-	const bool direct = sink && sink->begin((int)width, (int)height);
+	times.begin += svcGetSystemTick() - begin - (times.read - readBefore);
+	bool direct = false;
+	if (sink) {
+		Timer timer(times.texture);
+		direct = sink->begin((int)width, (int)height);
+	}
 	bool full = false, packing = true;
 	int gaps = 0;
 	size_t bytes = 0;
 	for (uint32_t y = 0; y < height && !full; y += STRIP) {
 		const uint32_t n = std::min<uint32_t>(STRIP, height - y);
 		const uint64_t t0 = svcGetSystemTick(), read = times.read;
-		for (uint32_t i = 0; i < n; i++) png_read_row(png, (png_bytep)&rows[(size_t)i * width], nullptr);
+		if (fast) {
+			if (!reader.rows((int)n, rows)) {
+				error = "damaged PNG file";
+				return nullptr;
+			}
+		} else {
+			for (uint32_t i = 0; i < n; i++) png_read_row(png, (png_bytep)&rows[(size_t)i * width], nullptr);
+		}
 		const uint64_t t1 = svcGetSystemTick();
 		times.decode += t1 - t0 - (times.read - read);
 		if (direct) sink->rows((int)y, (int)n, rows);
@@ -182,7 +234,7 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 		}
 		if (!packing) std::vector<Strip>().swap(image->strips);
 	}
-	png_destroy_read_struct(&png, &info, nullptr);
+	if (!fast) png_destroy_read_struct(&png, &info, nullptr);
 	times.images++;
 	if (gaps) fprintf(stderr, "out of memory: %d of %d strips of an image left out\n", gaps, (int)image->strips.size());
 	if (full) {

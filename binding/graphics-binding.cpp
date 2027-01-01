@@ -34,6 +34,11 @@ RB_METHOD(graphicsDelta) {
     return ret;
 }
 
+#ifdef __3DS__
+/* mkxp-z-3ds: in 3ds/ruby/patches/0007 */
+extern "C" void rb_gc_portal_frame_step(unsigned int budget_us);
+#endif
+
 RB_METHOD_GUARD(graphicsUpdate)
 {
     RB_UNUSED_PARAM;
@@ -44,6 +49,9 @@ RB_METHOD_GUARD(graphicsUpdate)
     }, 0, 0, 0);
 #else
     shState->graphics().update();
+#endif
+#ifdef __3DS__
+    rb_gc_portal_frame_step(2000);
 #endif
     return Qnil;
 }

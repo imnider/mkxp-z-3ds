@@ -84,8 +84,11 @@ public:
 	enum Existence { UNKNOWN, MISSING, PRESENT };
 	Existence assetExists(const char *filename);
 
+	/* Fills those listings while the game starts */
+	void listAssetsInBackground();
+
 	/* Call after writing a file with the engine: forgets the kept listings */
-	void forgetListings();
+	void forgetListing(const char *filename);
 #endif
 
 	const char *desensitize(const char *filename);

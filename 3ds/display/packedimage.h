@@ -33,8 +33,19 @@ public:
 	};
 
 	// Where the time of load() goes, in system ticks, added up since the program started. memory: asking
-	// how much is free.
-	struct Times { uint64_t read = 0, decode = 0, upload = 0, pack = 0, memory = 0; uint32_t images = 0; };
+	// how much is free. open, close: any file the game loads by name. begin: the
+	// PNG header. texture: getting one. keep: adding the image to those kept.
+	struct Times {
+		uint64_t open = 0, close = 0, begin = 0, texture = 0, read = 0, decode = 0, upload = 0, pack = 0, memory = 0, keep = 0;
+		uint32_t images = 0;
+	};
+	// Adds the time of a block to one of them
+	struct Timer {
+		uint64_t &sum;
+		const uint64_t start;
+		explicit Timer(uint64_t &sum);
+		~Timer();
+	};
 	static Times times;
 
 	// Packs a PNG file. Null, with ops back at the start, if it is not a PNG or interlaced; null with
@@ -58,6 +69,9 @@ public:
 	static uint32_t *rowBuffer();
 
 	size_t bytes() const;
+	// Moves all pixels to one block of linear memory, if that leaves `reserve` bytes of it free.
+	bool moveToLinear(size_t reserve);
+	bool inLinear() const { return whole.data != nullptr; }
 	int width() const { return w; }
 	int height() const { return h; }
 
@@ -71,6 +85,7 @@ private:
 		uint8_t *data = nullptr;
 		size_t size = 0;
 		bool linear = false;
+		bool part = false; // of `whole`: not freed on its own
 		Block() {}
 		Block(Block &&o) noexcept { *this = std::move(o); }
 		Block &operator=(Block &&o) noexcept;
@@ -87,6 +102,7 @@ private:
 	static Strip pack(const uint32_t *pixels, size_t count, bool heapOnly);
 
 	int w = 0, h = 0;
+	Block whole; // see moveToLinear
 	std::vector<Strip> strips;
 };
 

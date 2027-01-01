@@ -37,6 +37,10 @@
 #include <strings.h>
 #endif
 
+#ifdef __3DS__
+#include <3ds.h>
+#include "packedimage.h"
+#endif
 #include <algorithm>
 #include <stack>
 #include <stdio.h>
@@ -202,6 +206,9 @@ static int SDL_RWopsClose(SDL_RWops *ops) {
   if (!f)
     return -1;
 
+#ifdef __3DS__
+  PackedImage::Timer timer(PackedImage::times.close);
+#endif
   int result = PHYSFS_close(f);
   ops->hidden.unknown.data1 = 0;
 
@@ -250,6 +257,12 @@ static const char *findExt(const char *filename) {
 }
 
 static void initReadOps(PHYSFS_File *handle, SDL_RWops &ops, bool freeOnClose) {
+#ifdef __3DS__
+  /* mkxp-z-3ds: PhysFS passes every read on to the system, and there each one is a request to another
+   * process and to the SD card. libpng reads 4 to 8 bytes at a time around its data, Vorbis jumps
+   * around the file. If there is no memory for the buffer, the file works without it. */
+  PHYSFS_setBuffer(handle, 64 * 1024);
+#endif
   ops.size = SDL_RWopsSize;
   ops.seek = SDL_RWopsSeek;
   ops.read = SDL_RWopsRead;
@@ -289,6 +302,8 @@ struct FileSystemPrivate {
    * lower case directory -> file names, sorted without case. */
   BoostHash<std::string, std::vector<std::string>> listings;
   SDL_mutex *listingsLock = SDL_CreateMutex(); /* audio opens files on other threads */
+  Thread lister = nullptr; /* lists the asset folders while the game starts */
+  volatile bool listerQuit = false;
 #endif
 };
 
@@ -329,6 +344,13 @@ FileSystem::FileSystem(const char *argv0, bool allowSymlinks) {
 }
 
 FileSystem::~FileSystem() {
+#ifdef __3DS__
+  if (p->lister) {
+    p->listerQuit = true;
+    threadJoin(p->lister, U64_MAX);
+    threadFree(p->lister);
+  }
+#endif
   delete p;
 
   if (PHYSFS_deinit() == 0)
@@ -601,7 +623,13 @@ openReadEnumCB(void *d, const char *dirpath, const char *filename) {
   if (data.pathTrans)
     fullPath = (*data.pathTrans)[fullPath].c_str();
 
+#ifdef __3DS__
+  const uint64_t openStart = svcGetSystemTick();
+#endif
   PHYSFS_File *phys = PHYSFS_openRead(fullPath);
+#ifdef __3DS__
+  PackedImage::times.open += svcGetSystemTick() - openStart;
+#endif
 
   if (!phys) {
     /* Failing to open this file here means there must
@@ -657,7 +685,9 @@ static std::vector<std::string> findInListing(FileSystemPrivate *p, const char *
       if (last == '.' || last == '\0')
         found.push_back(*it);
     }
-    if (!found.empty() || fresh)
+    /* The game does not add files to these while it plays, and listing one takes up to half a second */
+    const bool assets = key.compare(0, 8, "graphics") == 0 || key.compare(0, 5, "audio") == 0;
+    if (!found.empty() || fresh || assets)
       break;
     fresh = true;
   }
@@ -701,9 +731,46 @@ FileSystem::Existence FileSystem::assetExists(const char *filename) {
   return present ? PRESENT : MISSING;
 }
 
-void FileSystem::forgetListings() {
+/* Large folders take up to half a second to list: do it before the game asks for a file in them */
+static void listFolders(FileSystemPrivate *p, const std::string &dir) {
+  std::vector<std::string> names;
+  PHYSFS_enumerate(dir.c_str(), listingCB, &names);
+  std::sort(names.begin(), names.end(), lessNoCase);
+  std::string key = dir;
+  strTolower(key);
   SDL_LockMutex(p->listingsLock);
-  p->listings.clear();
+  if (!p->listings.contains(key)) p->listings[key] = names;
+  SDL_UnlockMutex(p->listingsLock);
+
+  for (const std::string &name : names) {
+    if (p->listerQuit) return;
+    if (name.find('.') != std::string::npos) continue;
+    const std::string path = dir + "/" + name;
+    PHYSFS_Stat stat;
+    if (PHYSFS_stat(path.c_str(), &stat) && stat.filetype == PHYSFS_FILETYPE_DIRECTORY)
+      listFolders(p, path);
+  }
+}
+
+static void listerFun(void *arg) {
+  FileSystemPrivate *p = static_cast<FileSystemPrivate *>(arg);
+  listFolders(p, "Graphics");
+  listFolders(p, "Audio");
+}
+
+void FileSystem::listAssetsInBackground() {
+  /* Only on the free core of a New 3DS */
+  if (!p->lister)
+    p->lister = threadCreate(listerFun, p, 64 * 1024, 0x3E, 2, false);
+}
+
+void FileSystem::forgetListing(const char *filename) {
+  std::string key = normalize(filename, false, false);
+  size_t slash = key.rfind('/');
+  key.resize(slash == std::string::npos ? 0 : slash);
+  strTolower(key);
+  SDL_LockMutex(p->listingsLock);
+  p->listings.remove(key);
   SDL_UnlockMutex(p->listingsLock);
 }
 #endif

@@ -29,6 +29,7 @@
 #include <tremor/ivorbisfile.h>
 
 #include <algorithm>
+#include <deque>
 #include <set>
 #include <string>
 #include <vector>
@@ -518,6 +519,111 @@ struct AudioPrivate {
 	u64 seStarted[SE_CHANNELS] = {};
 	u64 seClock = 0;
 
+	// Opening a song or decoding a sound effect takes 0.05 to 0.5 s, so a loader thread does it, below
+	// the audio thread on the same core: the game goes on and the sound starts a moment later. All of
+	// this is guarded by `lock`, except the work itself. A newer request or a stop cancels a song; a
+	// stopped sound effect is still kept in the cache.
+	struct Job {
+		Stream *stream = nullptr; // nullptr: a sound effect
+		std::string name;
+		float volume = 1, pitch = 1;
+		double pos = 0;
+		u32 id = 0;
+	};
+	std::deque<Job> jobs;
+	Job wanted[3]; // the song each stream waits for (id 0: none)
+	u32 lastId = 0, seStops = 0;
+	Thread loader = nullptr;
+	LightEvent work;
+	volatile bool loaderQuit = false;
+
+	static void loaderFun(void *arg) {
+		AudioPrivate *p = static_cast<AudioPrivate *>(arg);
+		while (!p->loaderQuit) {
+			LightLock_Lock(&p->lock);
+			bool any = !p->jobs.empty();
+			Job job;
+			if (any) {
+				job = p->jobs.front();
+				p->jobs.pop_front();
+			}
+			LightLock_Unlock(&p->lock);
+			if (!any) {
+				LightEvent_Wait(&p->work);
+				continue;
+			}
+			try {
+				if (job.stream)
+					p->loadSong(job);
+				else
+					p->loadSE(job);
+			} catch (const Exception &e) {
+				fprintf(stderr, "audio: %s: %s\n", job.name.c_str(), e.msg.c_str());
+				p->songDone(job);
+			} catch (const std::exception &e) {
+				fprintf(stderr, "audio: %s: %s\n", job.name.c_str(), e.what());
+				p->songDone(job);
+			}
+		}
+	}
+
+	Job &wantedFor(Stream *s) { return wanted[s == &bgm ? 0 : s == &bgs ? 1 : 2]; }
+
+	// The request failed: stop waiting for it, unless there is a newer one.
+	void songDone(const Job &job) {
+		if (!job.stream) return;
+		LightLock_Lock(&lock);
+		if (wantedFor(job.stream).id == job.id) {
+			wantedFor(job.stream).id = 0;
+			job.stream->stop();
+		}
+		LightLock_Unlock(&lock);
+	}
+
+	void loadSong(const Job &job) {
+		LightLock_Lock(&lock);
+		bool current = wantedFor(job.stream).id == job.id;
+		LightLock_Unlock(&lock);
+		if (!current) return;
+		Decoder *d;
+		{
+			SlowLog slow("song open", job.name);
+			d = openDecoder(job.name);
+		}
+		if (!d) return songDone(job);
+		LightLock_Lock(&lock);
+		Job &want = wantedFor(job.stream);
+		if (want.id == job.id) {
+			want.id = 0;
+			bool held = job.stream == &bgm && (meState == BgmFadingOut || meState == MePlaying);
+			// The volume may have changed meanwhile
+			job.stream->start(d, job.name, want.volume, job.pitch, job.pos, held);
+			d = nullptr;
+			if (held) {
+				bgm.duck = 0;
+				bgm.deferred = true;
+			}
+		}
+		LightLock_Unlock(&lock);
+		delete d;
+	}
+
+	void loadSE(const Job &job) {
+		LightLock_Lock(&lock);
+		bool cached = seFind(job.name) != nullptr;
+		LightLock_Unlock(&lock);
+		SEBuffer *fresh = cached ? nullptr : decodeSE(job.name);
+		LightLock_Lock(&lock);
+		if (fresh) {
+			seCache.push_back(fresh);
+			seBytes += fresh->bytes;
+		}
+		// Found again: another sound cannot have evicted it, only this thread does
+		SEBuffer *buf = seFind(job.name);
+		if (buf && job.id == seStops) seStart(buf, job.volume, job.pitch);
+		LightLock_Unlock(&lock);
+	}
+
 	static void frameCallback(void *data) { LightEvent_Signal(&static_cast<AudioPrivate *>(data)->wake); }
 
 	static void threadFun(void *arg) {
@@ -561,12 +667,29 @@ struct AudioPrivate {
 			ndspExit();
 			return;
 		}
+		LightEvent_Init(&work, RESET_ONESHOT);
+		loader = threadCreate(loaderFun, this, 128 * 1024, std::min<s32>(0x3E, prio + 4), core, false);
+		if (!loader) {
+			fprintf(stderr, "audio: cannot create the loader thread, no sound\n");
+			quit = true;
+			LightEvent_Signal(&wake);
+			threadJoin(thread, U64_MAX);
+			threadFree(thread);
+			ndspSetCallback(nullptr, nullptr);
+			freeAll();
+			ndspExit();
+			return;
+		}
 		ready = true;
 		fprintf(stderr, "audio: ndsp ready, audio thread on core %d\n", core);
 	}
 
 	~AudioPrivate() {
 		if (!ready) return;
+		loaderQuit = true;
+		LightEvent_Signal(&work);
+		threadJoin(loader, U64_MAX);
+		threadFree(loader);
 		quit = true;
 		LightEvent_Signal(&wake);
 		threadJoin(thread, U64_MAX);
@@ -671,34 +794,35 @@ struct AudioPrivate {
 	void play(Stream &s, const char *filename, int volume, int pitch, double pos) {
 		std::string name = filename ? filename : "";
 		if (!ready) return checkExists(name);
-		SlowLog slow("audio play", name);
 		float vol = clampVolume(volume), pit = clampPitch(pitch);
 		LightLock_Lock(&lock);
-		if (s.active && !s.fadingOut && name == s.file && pit == s.pitch) {
+		Job &want = wantedFor(&s);
+		if (want.id && want.name == name && want.pitch == pit) { // being opened already
+			want.volume = vol;
+			LightLock_Unlock(&lock);
+			return;
+		}
+		if (!want.id && s.active && !s.fadingOut && name == s.file && pit == s.pitch) {
 			s.volume = vol;
 			s.applyVolume();
 			LightLock_Unlock(&lock);
 			return;
 		}
+		want.stream = &s;
+		want.name = name;
+		want.volume = vol;
+		want.pitch = pit;
+		want.pos = pos;
+		want.id = ++lastId ? lastId : ++lastId;
+		jobs.push_back(want);
 		LightLock_Unlock(&lock);
-		Decoder *d = openDecoder(name); // file I/O outside the lock; throws if missing
-		LightLock_Lock(&lock);
-		if (d) {
-			bool held = &s == &bgm && (meState == BgmFadingOut || meState == MePlaying);
-			s.start(d, name, vol, pit, pos, held);
-			if (held) {
-				bgm.duck = 0;
-				bgm.deferred = true;
-			}
-		} else {
-			s.stop();
-		}
-		LightLock_Unlock(&lock);
+		LightEvent_Signal(&work);
 	}
 
 	void stop(Stream &s) {
 		if (!ready) return;
 		LightLock_Lock(&lock);
+		wantedFor(&s).id = 0;
 		s.stop();
 		LightLock_Unlock(&lock);
 	}
@@ -706,6 +830,7 @@ struct AudioPrivate {
 	void fade(Stream &s, int ms) {
 		if (!ready) return;
 		LightLock_Lock(&lock);
+		wantedFor(&s).id = 0;
 		s.fade(ms);
 		LightLock_Unlock(&lock);
 	}
@@ -713,7 +838,7 @@ struct AudioPrivate {
 	double pos(Stream &s) {
 		if (!ready) return 0;
 		LightLock_Lock(&lock);
-		double r = s.position();
+		double r = wantedFor(&s).id ? wantedFor(&s).pos : s.position();
 		LightLock_Unlock(&lock);
 		return r;
 	}
@@ -735,6 +860,7 @@ struct AudioPrivate {
 	}
 
 	void seStopLocked() {
+		++seStops; // and those still being decoded
 		for (int i = 0; i < SE_CHANNELS; ++i) {
 			ndspChnWaveBufClear(CH_SE + i);
 			seWb[i].status = NDSP_WBUF_FREE; // detached: not busy any more (seBusy)
@@ -760,7 +886,7 @@ struct AudioPrivate {
 		}
 	}
 
-	// Decodes a whole SE into linear memory (Ruby thread, outside the lock). nullptr if it
+	// Decodes a whole SE into linear memory (loader thread, outside the lock). nullptr if it
 	// cannot be played or there is no linear memory; throws if the file is missing.
 	SEBuffer *decodeSE(const std::string &name) {
 		SlowLog slow("se decode", name);
@@ -817,23 +943,22 @@ struct AudioPrivate {
 		float vol = clampVolume(volume), pit = clampPitch(pitch);
 		LightLock_Lock(&lock);
 		SEBuffer *buf = seFind(name);
-		LightLock_Unlock(&lock);
-		if (!buf) {
-			SEBuffer *fresh = decodeSE(name);
-			if (!fresh) return;
-			LightLock_Lock(&lock);
-			buf = seFind(name); // decoded meanwhile by nobody else (one Ruby thread), but be safe
-			if (buf) {
-				linearFree(fresh->pcm);
-				delete fresh;
-			} else {
-				buf = fresh;
-				seCache.push_back(buf);
-				seBytes += buf->bytes;
-			}
-			LightLock_Unlock(&lock);
+		if (buf) {
+			seStart(buf, vol, pit);
+		} else {
+			Job job;
+			job.name = name;
+			job.volume = vol;
+			job.pitch = pit;
+			job.id = seStops;
+			jobs.push_back(job);
 		}
-		LightLock_Lock(&lock);
+		LightLock_Unlock(&lock);
+		if (!buf) LightEvent_Signal(&work);
+	}
+
+	// Lock held.
+	void seStart(SEBuffer *buf, float vol, float pit) {
 		int k = -1;
 		for (int i = 0; i < SE_CHANNELS && k < 0; ++i)
 			if (!seBusy(i)) k = i;
@@ -858,12 +983,12 @@ struct AudioPrivate {
 		seOn[k] = buf;
 		seStarted[k] = ++seClock;
 		buf->lastUse = seClock;
-		LightLock_Unlock(&lock);
 	}
 
 	void reset() {
 		if (!ready) return;
 		LightLock_Lock(&lock);
+		for (Job &want : wanted) want.id = 0;
 		bgm.stop();
 		bgs.stop();
 		me.stop();

@@ -228,6 +228,18 @@ static void mriBindingInit() {
     else
         assert(!"unreachable");
     
+#ifdef __3DS__
+    // mkxp-z-3ds: RPG::Cache.clear and many games call GC.start on every map change and battle. A
+    // complete collection stops the game for half a second here, so by default it is only started and
+    // Ruby spreads the work. Loading an image that does not fit still runs a complete one (rb_gc_start).
+    rb_eval_string(
+        "GC.singleton_class.prepend(Module.new {\n"
+        "  def start(full_mark: true, immediate_mark: false, immediate_sweep: false)\n"
+        "    super\n"
+        "  end\n"
+        "})\n");
+#endif
+    
     VALUE mod = rb_define_module("System");
     _rb_define_module_function(mod, "delta", mkxpDelta);
     _rb_define_module_function(mod, "uptime", mkxpDelta);

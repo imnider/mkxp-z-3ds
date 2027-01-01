@@ -22,6 +22,8 @@
 #include <array>
 #include <list>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include "bitmap.h"
 
 #include <SDL.h>
@@ -615,20 +617,21 @@ struct BitmapPrivate
 
 #ifdef __3DS__
 /* mkxp-z-3ds: image files are kept packed (packedimage.h), by file name. Bitmaps over the texture size
- * (tilesets) share theirs while one of them is alive. Recently loaded smaller ones are kept too:
- * opening and decoding a file takes the 3DS from 50 to 300 ms, and games free an image only to load it
- * again a moment later (Essentials: the grass and dust animation on every step). Least recently used
- * out. Only the RGSS thread loads bitmaps. */
+ * (tilesets) share theirs while one of them is alive. Recently loaded ones are kept too: decoding a
+ * file takes the 3DS from 10 to 750 ms, and games free an image only to load it again a moment later
+ * (the tileset of a town after each house, everything in a battle). They go to linear memory, which
+ * usually has 10 to 25 MB free, and leave it when a texture needs the room (gl3ds allocLinear); in the
+ * heap only while it has plenty. Least recently used out. Only the RGSS thread loads bitmaps. */
 struct ImageStore
 {
-    typedef std::shared_ptr<const PackedImage> Image;
-    static const size_t MAX_BYTES = 4u << 20;
-    static const size_t MAX_IMAGE_BYTES = 1u << 20;
+    typedef std::shared_ptr<PackedImage> Image;
+    static const size_t MAX_BYTES = 12u << 20;
+    static const size_t MAX_IMAGE_BYTES = 6u << 20;
     static const size_t HEAP_RESERVE = 10u << 20;
+    static const size_t LINEAR_RESERVE = 10u << 20; // for textures, when an image is added
 
-    std::map<std::string, std::weak_ptr<const PackedImage>> known;
+    std::map<std::string, std::weak_ptr<PackedImage>> known;
     std::list<Image> recent; // most recent first
-    size_t bytes = 0;
 
     Image get(const std::string &name)
     {
@@ -651,20 +654,46 @@ struct ImageStore
                 if (it->second.expired()) it = known.erase(it);
                 else ++it;
         known[name] = image;
-        const size_t size = image->bytes();
-        if (isLarge(*image) || size > MAX_IMAGE_BYTES) return;
-        /* asked once: it goes through all free blocks of the heap */
+        if (image->bytes() > MAX_IMAGE_BYTES) return;
+        recent.push_front(image);
+
+        /* A large image stays where it is while the map uses it, and costs nothing here. Once only this
+         * list holds it, it moves like the others. */
+        size_t bytes = 0;
         const uint64_t t = svcGetSystemTick();
         size_t room = gl3dsHeapFree();
         PackedImage::times.memory += svcGetSystemTick() - t;
-        while (!recent.empty() && (bytes + size > MAX_BYTES || room < HEAP_RESERVE))
+        for (auto it = recent.begin(); it != recent.end();)
         {
-            room += recent.back()->bytes();
-            dropLast();
+            PackedImage &kept = **it;
+            const size_t size = kept.bytes();
+            if (isLarge(kept) && (it == recent.begin() || it->use_count() > 1))
+            {
+                ++it;
+                continue;
+            }
+            bool keep = bytes + size <= MAX_BYTES;
+            if (keep && !kept.inLinear())
+            {
+                if (kept.moveToLinear(LINEAR_RESERVE)) room += size;
+                else if (room < HEAP_RESERVE) keep = false;
+            }
+            if (keep)
+            {
+                bytes += size;
+                ++it;
+                continue;
+            }
+            if (!kept.inLinear()) room += size;
+            it = recent.erase(it);
         }
-        if (room < HEAP_RESERVE) return;
-        recent.push_front(image);
-        bytes += size;
+    }
+
+    /* Whether to pack an image that goes straight to a texture, to keep it */
+    static bool roomToKeep()
+    {
+        const size_t heap = gl3dsHeapFree();
+        return heap >= HEAP_RESERVE || (heap >= (4u << 20) && linearSpaceFree() >= LINEAR_RESERVE + (2u << 20));
     }
 
     static bool isLarge(const PackedImage &image)
@@ -672,17 +701,48 @@ struct ImageStore
         return image.width() > glState.caps.maxTexSize || image.height() > glState.caps.maxTexSize;
     }
 
-    void dropLast()
+    /* Frees the one not used for longest. False if there is none. */
+    bool dropLast()
     {
-        bytes -= recent.back()->bytes();
-        recent.pop_back();
+        for (auto it = recent.end(); it != recent.begin();)
+            if ((--it)->use_count() == 1)
+            {
+                recent.erase(it);
+                return true;
+            }
+        return false;
+    }
+
+    /* The name alone, in lower case: the game may have asked for it with another path or no extension */
+    static std::string plainName(const std::string &path)
+    {
+        const size_t slash = path.find_last_of("/\\");
+        std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+        name.resize(std::min(name.size(), name.rfind('.')));
+        for (char &c : name) c = tolower(c);
+        return name;
+    }
+
+    /* The file was written: what was read from it is old */
+    void forget(const std::string &written)
+    {
+        const std::string name = plainName(written);
+        for (auto it = known.begin(); it != known.end();)
+        {
+            if (plainName(it->first) != name)
+            {
+                ++it;
+                continue;
+            }
+            recent.remove(it->second.lock());
+            it = known.erase(it);
+        }
     }
 
     /* Frees what is kept only for speed */
     void clearRecent()
     {
         recent.clear();
-        bytes = 0;
     }
 };
 static ImageStore imageStore;
@@ -710,7 +770,7 @@ struct TextureSink : PackedImage::Sink
         used = true;
         /* once for each image: asking goes through all free blocks of the heap */
         const uint64_t t = svcGetSystemTick();
-        roomToKeep = gl3dsHeapFree() >= ImageStore::HEAP_RESERVE;
+        roomToKeep = ImageStore::roomToKeep();
         PackedImage::times.memory += svcGetSystemTick() - t;
         TEX::bind(tex.tex);
         gl3dsUploadBegin(width, height);
@@ -722,7 +782,7 @@ struct TextureSink : PackedImage::Sink
     }
     bool keep(size_t bytes) override
     {
-        return bytes <= ImageStore::MAX_IMAGE_BYTES && roomToKeep;
+        return bytes <= (2u << 20) && roomToKeep;
     }
     void release()
     {
@@ -735,7 +795,7 @@ struct TextureSink : PackedImage::Sink
 struct BitmapOpenHandler : FileSystem::OpenHandler
 {
 #ifdef __3DS__
-    std::shared_ptr<const PackedImage> packed;
+    std::shared_ptr<PackedImage> packed;
     TextureSink sink;
     bool direct = true;
 #endif
@@ -856,7 +916,10 @@ Bitmap::Bitmap(const char *filename)
 #ifdef __3DS__
         else if (handler.packed) {
             if (handler.packed->complete())
+            {
+                PackedImage::Timer timer(PackedImage::times.keep);
                 imageStore.put(filenameStd, handler.packed);
+            }
             if (handler.sink.used) {
                 p = new BitmapPrivate(this);
                 p->gl = handler.sink.tex;
@@ -3265,10 +3328,9 @@ void Bitmap::saveToFile(const char *filename)
     guardDisposed();
 
 #ifdef __3DS__
-    imageStore.clearRecent();
-    imageStore.known.clear();
+    imageStore.forget(filename);
     p->ownMega();
-    shState->fileSystem().forgetListings();
+    shState->fileSystem().forgetListing(filename);
 #endif
     
     if (hasHires()) {
@@ -3690,6 +3752,57 @@ static inline void blendText(SDL_Surface *txtSrf, const SDL_Rect &inRect, const 
     }
 }
 
+#ifdef __3DS__
+/* mkxp-z-3ds: games write messages letter by letter, and each letter four times for its shadow. Drawing
+ * a text and sending it to the GPU takes 0.5 ms, so keep the last ones as textures. */
+struct TextCache
+{
+    struct Entry
+    {
+        std::shared_ptr<Bitmap> image;
+        size_t bytes;
+        std::list<std::string>::iterator use;
+    };
+    static const size_t MAX_BYTES = 1024 * 1024;
+
+    std::unordered_map<std::string, Entry> entries;
+    std::list<std::string> order; /* last used first */
+    size_t bytes = 0;
+
+    void remove(const std::string &key)
+    {
+        auto it = entries.find(key);
+        bytes -= it->second.bytes;
+        order.erase(it->second.use);
+        entries.erase(it);
+    }
+
+    std::shared_ptr<Bitmap> get(const std::string &key)
+    {
+        auto it = entries.find(key);
+        if (it == entries.end())
+            return nullptr;
+        if (it->second.image->isDisposed()) /* the game was restarted */
+        {
+            remove(std::string(key));
+            return nullptr;
+        }
+        order.splice(order.begin(), order, it->second.use);
+        return it->second.image;
+    }
+
+    void put(const std::string &key, const std::shared_ptr<Bitmap> &image)
+    {
+        const size_t size = (size_t)findNextPow2(image->width()) * findNextPow2(image->height()) * 4;
+        while (!order.empty() && bytes + size > MAX_BYTES)
+            remove(std::string(order.back()));
+        order.push_front(key);
+        entries[key] = Entry{image, size, order.begin()};
+        bytes += size;
+    }
+};
+#endif
+
 void Bitmap::drawText(const IntRect &rect, const char *str, int align)
 {
     guardDisposed();
@@ -3848,7 +3961,25 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
         }
     }
     
+#ifdef __3DS__
+    /* Never destroyed: its bitmaps must not outlive the renderer at exit */
+    static TextCache &cache = *new TextCache;
+    std::string cacheKey;
+    std::shared_ptr<Bitmap> cached;
+    if (!scaledOutlineSize && !p->megaSurface && !p->packed && !p->selfLores && alignmentWidth <= 256)
+    {
+        char head[64];
+        snprintf(head, sizeof(head), "%p %d %d%d %08lx|", (void *)sdlFont, TTF_GetFontStyle(sdlFont),
+                 p->font->isSolid(), p->font->getShadow(),
+                 (unsigned long)((uint32_t)c.r << 24 | c.g << 16 | c.b << 8 | c.a));
+        cacheKey = std::string(head) + str;
+        cached = cache.get(cacheKey);
+    }
+    SDL_Surface *txtSurf = nullptr;
+    if (!cached) {
+#else
     SDL_Surface *txtSurf;
+#endif
     
     if (p->font->isSolid())
         txtSurf = TTF_RenderUTF8_Solid(sdlFont, str, c);
@@ -3870,6 +4001,15 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
 
         applyShadow(txtSurf, *p->format, c, scaledShadowSize);
     }
+#ifdef __3DS__
+    if (!cacheKey.empty())
+    {
+        cached = std::make_shared<Bitmap>(txtSurf, nullptr, false);
+        txtSurf = nullptr;
+        cache.put(cacheKey, cached);
+    }
+    }
+#endif
     
     int alignX = rect.x;
     
@@ -3950,17 +4090,30 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
         txtSurf = outline;
     }
     
+#ifdef __3DS__
+    const int textW = txtSurf ? txtSurf->w : cached->width();
+    const int textH = txtSurf ? txtSurf->h : cached->height();
+#else
+    const int textW = txtSurf->w, textH = txtSurf->h;
+#endif
     IntRect destRect(alignX, alignY,
-                    std::min(rect.w, (int)(txtSurf->w * squeeze)),
-                    std::min(rect.h, txtSurf->h));
+                    std::min(rect.w, (int)(textW * squeeze)),
+                    std::min(rect.h, textH));
     
     destRect.w = std::min(destRect.w, width() - destRect.x);
     destRect.h = std::min(destRect.h, height() - destRect.y);
     
     IntRect sourceRect(scaledOutlineSize, scaledOutlineSize, destRect.w / squeeze, destRect.h);
     
-    Bitmap txtBitmap(txtSurf, nullptr, true);
     bool smooth = squeeze != 1.0f;
+#ifdef __3DS__
+    if (cached)
+    {
+        stretchBlt(destRect, *cached, sourceRect, 255, smooth);
+        return;
+    }
+#endif
+    Bitmap txtBitmap(txtSurf, nullptr, true);
     stretchBlt(destRect, txtBitmap, sourceRect, 255, smooth);
 }
 
@@ -4786,6 +4939,11 @@ int Bitmap::maxSize(){
 }
 
 #ifdef __3DS__
+bool Bitmap::freeOldestCached()
+{
+    return imageStore.dropLast();
+}
+
 void Bitmap::freeCaches()
 {
     imageStore.clearRecent();

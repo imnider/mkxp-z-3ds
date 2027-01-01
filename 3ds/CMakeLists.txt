@@ -97,7 +97,7 @@ set(PLATFORM_SOURCES
   platform/main3ds.cpp platform/eventthread3ds.cpp platform/filesystemImpl3ds.cpp
   platform/systemImpl3ds.cpp platform/audio3ds.cpp platform/net3ds.cpp platform/gamepicker.cpp
   platform/memory3ds.cpp platform/midi/midisynth.cpp
-  display/gl3ds.cpp display/packedimage.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
+  display/gl3ds.cpp display/packedimage.cpp display/pngreader.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
   display/frameprofile.cpp)
 
 add_executable(mkxp-z ${UPSTREAM_SOURCES} ${PLATFORM_SOURCES})
