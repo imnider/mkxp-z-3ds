@@ -403,8 +403,8 @@ int TileRenderer::addSource(Bitmap *bitmap, SourceKind kind, double frameSeconds
 	s.frameSeconds = frameSeconds;
 	s.width = bitmap->width();
 	s.height = bitmap->height();
-	s.packed = bitmap->packedImage();
-	bool inPlace = s.packed || (bitmap->isMega() && bitmap->megaSurface());
+	s.packed = bitmap->sourceImage();
+	bool inPlace = bitmap->packedImage() || (bitmap->isMega() && bitmap->megaSurface());
 	if (s.packed) {
 		/* nothing to copy */
 	} else if (inPlace) {

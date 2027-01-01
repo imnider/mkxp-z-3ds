@@ -286,7 +286,7 @@ void Plane::setBitmap(Bitmap *value)
 
 	p->bitmapDispCon = value->wasDisposed.connect(&PlanePrivate::bitmapDisposal, p);
 
-	if (value->isMega())
+	if (value->needsChild())
 	{
 		p->bitmap = value->spawnChild();
 		p->bitmap->getChildInfo()->wrap = true;

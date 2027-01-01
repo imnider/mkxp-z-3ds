@@ -62,6 +62,8 @@ involved.
   - presenting to the top screen.
 
   **Missing:**
+  - Bitmaps over 512 px in both directions: their texture (4 MB) fits in no VRAM bank (3 MB), so it could
+    not be drawn into. They stay in CPU memory too (`gl3dsCanDrawInto`).
   - Textures over 1024 px: the GL table reports 1024, so larger bitmaps stay CPU "mega
     surfaces" (mkxp-z). Drawing one directly is not possible; mkxp-z's RGSS Tilemap rejects
     tilesets taller than about 1300 px (the rmxp3ds converter splits them).
