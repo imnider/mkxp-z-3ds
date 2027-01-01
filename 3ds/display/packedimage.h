@@ -3,9 +3,9 @@
 //
 // An RGBA image needs one block for all its pixels: 2 MB for an attack animation, 16 MB for a tileset
 // (taller than a texture can be, so it stays in main memory). A game that has been running for a while
-// no longer has such blocks. Here every STRIP rows have their own palette of up to 256 colors and their own small block (a strip
-// with more colors stays RGBA). No color changes. PNG files are packed while they are read, so the
-// RGBA image never exists as a whole.
+// no longer has such blocks. Here every STRIP rows have their own palette of up to 256
+// colors and their own small block (a strip with more colors stays RGBA). No color changes. PNG files are
+// packed while they are read, so the RGBA image never exists as a whole.
 #ifndef PACKEDIMAGE_H
 #define PACKEDIMAGE_H
 
@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -20,12 +21,36 @@ class PackedImage {
 public:
 	static const int STRIP = 32;
 
-	// Packs a PNG file. Null, with ops back at the start, if it is not a PNG or interlaced; null with
-	// an error if it cannot be read.
-	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, std::string &error);
+	// Takes the rows of an image while it is read. Packing does not help images with many colors, so
+	// those that fit in a texture go straight there.
+	struct Sink {
+		virtual ~Sink() {}
+		// False if this size is not wanted: the image is then only packed.
+		virtual bool begin(int width, int height) = 0;
+		virtual void rows(int y, int count, const uint32_t *pixels) = 0;
+		// Whether to go on packing for later use, with this many bytes so far.
+		virtual bool keep(size_t bytes) = 0;
+	};
 
-	// Packs pixels that are already in memory. Throws std::bad_alloc.
-	static std::shared_ptr<PackedImage> fromPixels(const uint32_t *pixels, int width, int height);
+	// Packs a PNG file. Null, with ops back at the start, if it is not a PNG or interlaced; null with
+	// an error if it cannot be read. With a sink that takes the image, the result may have no pixels:
+	// see complete().
+	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, std::string &error, Sink *sink = nullptr);
+	bool complete() const { return h == 0 || !strips.empty(); }
+
+	// Packs pixels that are already in memory. Throws std::bad_alloc. heapOnly: never in linear memory.
+	static std::shared_ptr<PackedImage> fromPixels(const uint32_t *pixels, int width, int height, bool heapOnly = false);
+
+	// A copy with every color changed. Throws std::bad_alloc.
+	std::shared_ptr<PackedImage> mapped(uint32_t (*change)(uint32_t color, float by), float by) const;
+
+	// Last resort of load(): rows that fit nowhere become transparent instead of an error, so that a
+	// missing effect does not close the game.
+	static bool allowGaps;
+
+	// STRIP rows of up to 1024 pixels, for moving images around without a block of memory. Only for the
+	// RGSS thread, and only until the next call that loads or uploads an image.
+	static uint32_t *rowBuffer();
 
 	size_t bytes() const;
 	int width() const { return w; }
@@ -35,12 +60,26 @@ public:
 	void copyRow(int x, int y, int count, uint32_t *out) const;
 
 private:
+	// Memory for one strip: the heap, or linear memory when the heap has no room or the pixels are many
+	// and the textures leave enough.
+	struct Block {
+		uint8_t *data = nullptr;
+		size_t size = 0;
+		bool linear = false;
+		Block() {}
+		Block(Block &&o) noexcept { *this = std::move(o); }
+		Block &operator=(Block &&o) noexcept;
+		~Block() { reset(); }
+		void reset();
+		void allocate(size_t bytes, bool preferLinear, bool heapOnly); // throws std::bad_alloc
+	};
 	struct Strip {
-		std::vector<uint32_t> colors; // the palette, or the pixels when index is empty
-		std::vector<uint8_t> index;
+		enum Kind : uint8_t { ONE_COLOR, PALETTE, PIXELS } kind = ONE_COLOR;
+		uint32_t color = 0; // ONE_COLOR
+		Block block;        // PALETTE: 256 colors, then a byte per pixel. PIXELS: RGBA
 	};
 
-	static Strip pack(const uint32_t *pixels, size_t count);
+	static Strip pack(const uint32_t *pixels, size_t count, bool heapOnly);
 
 	int w = 0, h = 0;
 	std::vector<Strip> strips;

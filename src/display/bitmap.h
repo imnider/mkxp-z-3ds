@@ -81,6 +81,9 @@ struct ChildPublic
     // If the child won't even be visible, then we can skip all drawing operations for it.
     bool isVisible;
     
+    // mkxp-z-3ds: the child has another texture, of another size. Cleared by the Sprite.
+    bool resized = false;
+
     ChildPublic()
     :
     width(0),
@@ -124,7 +127,7 @@ public:
 	std::shared_ptr<const PackedImage> packedImage() const; /* null if this bitmap has none */
 #endif
 
-	Bitmap *spawnChild();
+	Bitmap *spawnChild(bool forSprite = false);
 	ChildPublic *getChildInfo();
 	void childUpdate();
 

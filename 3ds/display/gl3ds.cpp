@@ -408,7 +408,7 @@ void storeUnused(size_t want) {
 	for (Tex *t : order) {
 		if (linearSpaceFree() >= want || heapFree() < HEAP_RESERVE + t->tex.size) return;
 		try {
-			t->stored = PackedImage::fromPixels((const u32 *)t->tex.data, t->pw, t->ph);
+			t->stored = PackedImage::fromPixels((const u32 *)t->tex.data, t->pw, t->ph, true);
 		} catch (const std::bad_alloc &) {
 			return;
 		}
@@ -1665,17 +1665,29 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 size_t gl3dsHeapFree() { return heapFree(); }
 
 void gl3dsUploadPacked(const PackedImage &image) {
-	texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image.width(), image.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-	Tex *t = texture(st.boundTex[st.activeUnit]);
-	if (!t || !t->allocated) return;
-	PortalXPProfileScope prof_(RP_GLUPLOAD);
-	static u32 rows[PackedImage::STRIP * MAX_TEX]; // only the RGSS thread draws
+	gl3dsUploadBegin(image.width(), image.height());
+	u32 *const rows = PackedImage::rowBuffer();
 	for (int y = 0; y < image.height(); y += PackedImage::STRIP) {
 		const int n = std::min<int>(PackedImage::STRIP, image.height() - y);
 		for (int i = 0; i < n; i++) image.copyRow(0, y + i, image.width(), rows + (size_t)i * image.width());
-		uploadRect(*t, 0, y, image.width(), n, (const uint8_t *)rows, GL_RGBA);
+		gl3dsUploadRows(y, image.width(), n, rows);
 	}
-	C3D_TexFlush(&t->tex);
+}
+
+void gl3dsUploadBegin(int width, int height) {
+	texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+}
+
+void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels) {
+	PortalXPProfileScope prof_(RP_GLUPLOAD);
+	Tex *t = usable(st.boundTex[st.activeUnit]);
+	if (!t || !t->allocated || y < 0 || width > t->w || y + count > t->h) return;
+	if (!makeCpuAccessible(*t)) return;
+	prepareCpuWrite(*t, true);
+	uploadRect(*t, 0, y, width, count, (const uint8_t *)pixels, GL_RGBA);
+	// only these rows: the texture is upside down, in tiles of 8 rows
+	const int first = (t->ph - y - count) & ~7, last = (t->ph - y + 7) & ~7;
+	GSPGPU_FlushDataCache((u8 *)t->tex.data + (size_t)first * t->pw * 4, (size_t)(last - first) * t->pw * 4);
 }
 
 std::string gl3dsTextureSizes() {

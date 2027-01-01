@@ -191,8 +191,8 @@ involved.
     and `Game.rgss*`. A file that a script writes there with `File.open` is not noticed.
   - `src/display/bitmap.cpp`: the pixels of recently loaded images stay in memory (up to 10 MiB of linear memory), and bitmaps of the same image over 1024 px
     share it. Such images are packed while they load (`display/packedimage.h`): one byte per pixel and a
-    palette for every 32 rows, without changing colors, a quarter of the memory. Linear memory is 40 MB. Smaller images are
-    packed the same way while they load, so that no step needs a large block. When a texture does not fit, `gl3ds.cpp`
+    palette for every 32 rows, without changing colors, a quarter of the memory. Linear memory is 40 MB. Smaller images go
+    straight to their texture while they are read, 32 rows at a time (`PackedImage::Sink`). When a texture does not fit, `gl3ds.cpp`
     packs unused ones into the heap (`storeUnused`) and moves the rest together (`compactLinear`). When an image does not fit in memory, unused bitmaps are collected and it is tried again.
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to

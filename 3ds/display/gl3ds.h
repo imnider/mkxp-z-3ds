@@ -26,6 +26,9 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 // Fills the bound texture with an image, a few rows at a time.
 class PackedImage;
 void gl3dsUploadPacked(const PackedImage &image);
+// The same in steps, for an image that is being read. The texture must stay bound.
+void gl3dsUploadBegin(int width, int height);
+void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels);
 
 // What the heap can still give, in bytes (in pieces).
 size_t gl3dsHeapFree();

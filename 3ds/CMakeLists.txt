@@ -96,6 +96,7 @@ list(TRANSFORM UPSTREAM_SOURCES PREPEND "${MKXP_ROOT}/")
 set(PLATFORM_SOURCES
   platform/main3ds.cpp platform/eventthread3ds.cpp platform/filesystemImpl3ds.cpp
   platform/systemImpl3ds.cpp platform/audio3ds.cpp platform/net3ds.cpp platform/gamepicker.cpp
+  platform/memory3ds.cpp
   display/gl3ds.cpp display/packedimage.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
   display/frameprofile.cpp)
 
@@ -118,6 +119,11 @@ target_include_directories(mkxp-z SYSTEM PRIVATE
   ${FREETYPE_INCLUDE_DIRS} ${PHYSFS_INCLUDE_DIRS}
   "${RUBY3DS_DIR}/build/.ext/include/arm-eabi" "${RUBY3DS_DIR}/src/include")
 target_compile_options(mkxp-z PRIVATE -Wno-deprecated-declarations)
+# The heap continues in linear memory when it has no room: platform/memory3ds.cpp.
+foreach(name malloc calloc realloc memalign posix_memalign aligned_alloc free malloc_usable_size
+        linearAlloc linearMemAlign linearFree linearSpaceFree abort)
+  target_link_options(mkxp-z PRIVATE "-Wl,--wrap=${name}")
+endforeach()
 # Static libraries reference each other (Ruby, SDL, FreeType); one link group resolves any order.
 target_link_libraries(mkxp-z PRIVATE
   -Wl,--start-group

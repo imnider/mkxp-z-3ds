@@ -22,6 +22,9 @@
 #include "binding-types.h"
 #include "binding-util.h"
 #include "bitmap.h"
+#ifdef __3DS__
+#include "packedimage.h"
+#endif
 #include "disposable-binding.h"
 #include "exception.h"
 #include "font.h"
@@ -90,10 +93,16 @@ RB_METHOD_GUARD(bitmapInitialize) {
             fprintf(stderr, "loading %s failed: freeing memory and trying again\n", filename);
             Bitmap::freeCaches();
             rb_gc_start();
+            PackedImage::allowGaps = true;
             GFX_GUARD_EXC(
                 try {
                     b = new Bitmap(filename);
+                    PackedImage::allowGaps = false;
+                } catch (const Exception &) {
+                    PackedImage::allowGaps = false;
+                    throw;
                 } catch (const std::bad_alloc &) {
+                    PackedImage::allowGaps = false;
                     throw Exception(Exception::MKXPError, "Out of memory loading image '%s'", filename);
                 })
         }
