@@ -25,6 +25,8 @@
 //   ReadPixels) waits for the GPU only if that frame has not finished yet.
 // - Deletions are deferred until the GPU has finished every frame that may use the objects.
 #include "bitmap.h"
+#include "texpool.h"
+#include "sharedstate.h"
 #include "gl-fun.h"
 #include "gl3ds.h"
 #include "frameprofile.h"
@@ -33,6 +35,7 @@
 #include <citro3d.h>
 #include <malloc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
@@ -349,8 +352,35 @@ Tex *texture(GLuint name) {
 	return it == st.textures.end() ? nullptr : &it->second;
 }
 
-// Allocates a linear-memory texture. If memory is short while deferred deletions or unfinished
-// frames hold memory, waits for the GPU (which frees them) and tries again.
+// Linear memory gets fragmented: a 512x512 texture (1 MB) can fail with 6 MB free. Slides the textures
+// towards the start of the heap, lowest first, until `out` fits: linearAlloc takes the first gap that
+// fits, and freeing a texture joins its memory with the gap before it. GPU idle, outside a frame.
+bool compactLinear(C3D_Tex *out, u16 pw, u16 ph) {
+	if (linearSpaceFree() < (size_t)pw * ph * 4) return false;
+	std::vector<Tex *> order;
+	for (auto &kv : st.textures)
+		if (kv.second.allocated && !kv.second.inVram) order.push_back(&kv.second);
+	std::sort(order.begin(), order.end(), [](const Tex *a, const Tex *b) { return a->tex.data < b->tex.data; });
+	for (Tex *t : order) {
+		const size_t size = t->tex.size;
+		void *pixels = malloc(size); // the new place may overlap the old one
+		if (!pixels) continue;
+		memcpy(pixels, t->tex.data, size);
+		const void *before = t->tex.data;
+		C3D_TexDelete(&t->tex);
+		t->allocated = C3D_TexInit(&t->tex, t->pw, t->ph, GPU_RGBA8); // at worst where it was
+		if (t->allocated) {
+			memcpy(t->tex.data, pixels, size);
+			C3D_TexFlush(&t->tex);
+		}
+		free(pixels);
+		if (t->allocated && t->tex.data != before && C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
+	}
+	return false;
+}
+
+// Allocates a linear-memory texture. If memory is short, waits for the GPU (deferred deletions and
+// unfinished frames hold memory), then drops cached images, then closes gaps.
 bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	if (!st.deadTextures.empty() || !st.deadTargets.empty()) {
@@ -358,7 +388,9 @@ bool allocLinear(C3D_Tex *out, u16 pw, u16 ph) {
 		if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
 	}
 	Bitmap::freeCaches(); // images kept in linear memory for speed
-	return C3D_TexInit(out, pw, ph, GPU_RGBA8);
+	if (C3D_TexInit(out, pw, ph, GPU_RGBA8)) return true;
+	syncGpu();
+	return compactLinear(out, pw, ph);
 }
 
 // Before the CPU writes a texture: if a frame that used it may still be running, a linear texture
@@ -1339,8 +1371,17 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 	}
 	if (!t->allocated) {
 		t->pw = pow2(w), t->ph = pow2(h);
-		if (!allocLinear(&t->tex, t->pw, t->ph)) {
-			warnOnce("out of linear memory for textures");
+		bool ok = allocLinear(&t->tex, t->pw, t->ph);
+		if (!ok && shState) {
+			shState->texPool().clear(); // disposed bitmaps kept for reuse
+			syncGpu();
+			ok = allocLinear(&t->tex, t->pw, t->ph);
+		}
+		if (!ok) { // it will look empty
+			static int reports = 0;
+			if (reports++ < 20)
+				fprintf(stderr, "gl3ds: no linear memory for a %dx%d texture (%u KiB free)\n", (int)w, (int)h,
+				        (unsigned)(linearSpaceFree() / 1024));
 			return;
 		}
 		t->allocated = true;
@@ -1542,6 +1583,11 @@ void APIENTRY bindVertexArray(GLuint a) { st.boundVertexArray = a; }
 
 // Texture memory known to gl3ds (frame profile): allocated textures in linear memory and VRAM
 // (KiB) and their count, plus textures waiting for deferred deletion.
+bool gl3dsTextureReady(unsigned name) {
+	Tex *t = texture(name);
+	return t && t->allocated;
+}
+
 void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, unsigned *deadKb) {
 	size_t lin = 0, vram = 0, dead = 0;
 	unsigned n = 0;

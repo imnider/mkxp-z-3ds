@@ -47,6 +47,7 @@ u32 __stacksize__ = 256 * 1024;
 namespace {
 const size_t RGSS_STACK_SIZE = 1024 * 1024;
 const char *const STDERR_FILE = "sdmc:/portal-xp/mkxp-stderr.txt";
+const char *const STDERR_PREVIOUS = "sdmc:/portal-xp/mkxp-stderr-previous.txt"; // the run before this one
 
 const s64 EXIT_WATCHDOG_S = 8;
 const char *volatile exitStage = "running";
@@ -125,6 +126,8 @@ int main(int argc, char *argv[]) {
 	mkdir("sdmc:/portal-xp", 0777);
 	// Always the SD card, never the 3dslink host: libctru's connect blocks, so a PC that does not
 	// answer left the console on a black screen that ignored HOME.
+	remove(STDERR_PREVIOUS);
+	rename(STDERR_FILE, STDERR_PREVIOUS);
 	if (freopen(STDERR_FILE, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
 
 	int status = 0;

@@ -21,4 +21,7 @@ bool gl3dsShutdown();
 // Texture memory known to gl3ds, for the frame profile (KiB, count).
 void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, unsigned *deadKb);
 
+// False when there was no memory for the texture's pixels.
+bool gl3dsTextureReady(unsigned name);
+
 #endif

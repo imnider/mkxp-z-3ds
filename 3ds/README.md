@@ -193,7 +193,7 @@ involved.
     share it. When an image does not fit in memory, unused bitmaps are collected and it is tried again.
 - **Logs and messages:**
   - stderr (Ruby errors, `Debug()` output, `print`/`msgbox` text) goes to
-    `sdmc:/portal-xp/mkxp-stderr.txt`. The shutdown writes one `exit: <step>` line per step (flushed),
+    `sdmc:/portal-xp/mkxp-stderr.txt` (the run before: `mkxp-stderr-previous.txt`). The shutdown writes one `exit: <step>` line per step (flushed),
     ending with `exit: clean shutdown` after `C3D_Fini` (`gl3dsShutdown`) and `gfxExit`. When the
     system closes the app (HOME Menu, power button), draws and presents stop at once
     (`gl3dsCloseRequested`), and `gl3dsShutdown` waits at most 2 s for the GPU before `C3D_Fini`:
