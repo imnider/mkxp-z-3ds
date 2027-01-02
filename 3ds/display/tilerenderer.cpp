@@ -78,23 +78,21 @@ struct Source
 /* Copies a w x h block at (sx, sy) of an RGBA8 image into a TILE x TILE tile at (dx, dy). */
 void blitTile(const Source &s, uint8_t *dst, int dx, int dy, int sx, int sy, int w, int h)
 {
+	/* the part that is inside the image; the rest is empty */
+	const int x0 = std::max(sx, 0), x1 = std::min(sx + w, s.width);
 	for (int y = 0; y < h; ++y) {
-		if (!s.data && !s.packed) {
-			memset(dst + ((dy + y) * TILE + dx) * 4, 0, (size_t)w * 4);
-			continue;
-		}
 		uint8_t *d = dst + ((dy + y) * TILE + dx) * 4;
-		int yy = sy + y;
-		for (int x = 0; x < w; ++x) {
-			int xx = sx + x;
-			if (xx >= 0 && yy >= 0 && xx < s.width && yy < s.height)
-				if (s.packed)
-					s.packed->copyRow(xx, yy, 1, (uint32_t *)(d + x * 4));
-				else
-					memcpy(d + x * 4, s.data + (size_t)yy * s.pitch + xx * 4, 4);
-			else
-				memset(d + x * 4, 0, 4);
-		}
+		const int yy = sy + y;
+		const bool inside = (s.data || s.packed) && yy >= 0 && yy < s.height && x0 < x1;
+		if (!inside || x1 - x0 < w)
+			memset(d, 0, (size_t)w * 4);
+		if (!inside)
+			continue;
+		d += (x0 - sx) * 4;
+		if (s.packed)
+			s.packed->copyRow(x0, yy, x1 - x0, (uint32_t *)d);
+		else
+			memcpy(d, s.data + (size_t)yy * s.pitch + x0 * 4, (size_t)(x1 - x0) * 4);
 	}
 }
 } // namespace

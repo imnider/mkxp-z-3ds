@@ -24,6 +24,9 @@
 #include "binding-util.h"
 
 #include "filesystem.h"
+#ifdef __3DS__
+#include "gl3ds.h"
+#endif
 #include "sharedstate.h"
 #include "src/util/util.h"
 
@@ -206,6 +209,59 @@ struct MapFiles {
     }
 };
 static MapFiles mapFiles;
+
+/* mkxp-z-3ds: maps already read. Making the objects of a map takes the console longer than reading its file,
+ * and a game asks for the same few again and again: the town after every house, its neighbours, and a map
+ * only to see which song it has. What the game gets is a copy of the parts that games change: the map, its
+ * tiles, the list of events and the events. The pages of the events are shared. */
+struct Maps {
+    static const long MAX_KEPT = 8, KEPT_IF_TIGHT = 3;
+    VALUE kept = Qnil; // [name, map], last used first
+
+    static int copyEvent(VALUE key, VALUE event, VALUE events) {
+        rb_hash_aset(events, key, SPECIAL_CONST_P(event) ? event : rb_obj_dup(event));
+        return ST_CONTINUE;
+    }
+    static bool isMap(VALUE map) {
+        return RB_TYPE_P(map, RUBY_T_OBJECT) && RB_TYPE_P(rb_attr_get(map, rb_intern("@events")), RUBY_T_HASH) &&
+               !NIL_P(rb_attr_get(map, rb_intern("@data")));
+    }
+    static VALUE copy(VALUE map) {
+        VALUE ret = rb_obj_dup(map), events = rb_hash_new();
+        rb_hash_foreach(rb_attr_get(map, rb_intern("@events")), copyEvent, events);
+        rb_ivar_set(ret, rb_intern("@events"), events);
+        rb_ivar_set(ret, rb_intern("@data"), rb_obj_dup(rb_attr_get(map, rb_intern("@data"))));
+        return ret;
+    }
+    VALUE take(const char *name) {
+        for (long i = 0; !NIL_P(kept) && i < RARRAY_LEN(kept); i++) {
+            VALUE entry = rb_ary_entry(kept, i);
+            if (strcasecmp(RSTRING_PTR(rb_ary_entry(entry, 0)), name) == 0) return rb_ary_delete_at(kept, i);
+        }
+        return Qnil;
+    }
+    /* A copy of the map, or nil */
+    VALUE get(const char *name) {
+        VALUE entry = take(name);
+        if (NIL_P(entry)) return Qnil;
+        rb_ary_unshift(kept, entry);
+        return copy(rb_ary_entry(entry, 1));
+    }
+    /* Keeps a map just read, and returns what to give to the game */
+    VALUE put(const char *name, VALUE map) {
+        if (!isMap(map)) return map;
+        if (NIL_P(kept)) {
+            rb_gc_register_address(&kept);
+            kept = rb_ary_new();
+        }
+        take(name);
+        rb_ary_unshift(kept, rb_assoc_new(rb_str_new_cstr(name), map));
+        const long most = gl3dsHeapFree() < (8u << 20) ? KEPT_IF_TIGHT : MAX_KEPT;
+        while (RARRAY_LEN(kept) > most) rb_ary_pop(kept);
+        return copy(map);
+    }
+};
+static Maps maps;
 #endif
 
 VALUE
@@ -214,9 +270,11 @@ kernelLoadDataInt(const char *filename, bool rubyExc, bool raw) {
 #ifdef __3DS__
     const bool isMap = !raw && MapFiles::wants(filename);
     if (isMap) {
+        VALUE map = maps.get(filename);
+        if (!NIL_P(map)) return map;
         if (const std::string *kept = mapFiles.get(filename)) {
             VALUE data = rb_str_new(kept->data(), kept->size());
-            return rb_funcall2(rb_const_get(rb_cObject, rb_intern("Marshal")), rb_intern("load"), 1, &data);
+            return maps.put(filename, rb_funcall2(rb_const_get(rb_cObject, rb_intern("Marshal")), rb_intern("load"), 1, &data));
         }
     }
 #endif
@@ -232,6 +290,9 @@ kernelLoadDataInt(const char *filename, bool rubyExc, bool raw) {
         if (isMap && RB_TYPE_P(data, RUBY_T_STRING)) mapFiles.put(filename, RSTRING_PTR(data), RSTRING_LEN(data));
 #endif
         result = rb_funcall2(marsh, rb_intern("load"), 1, &data);
+#ifdef __3DS__
+        if (isMap) result = maps.put(filename, result);
+#endif
     } else {
         result = fileIntRead(0, 0, port);
     }
@@ -265,6 +326,7 @@ RB_METHOD(kernelSaveData) {
     
 #ifdef __3DS__
     mapFiles.forget(StringValueCStr(filename));
+    maps.take(StringValueCStr(filename));
 #endif
     VALUE file = rb_file_open_str(filename, "wb");
     
