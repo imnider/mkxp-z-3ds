@@ -1,0 +1,28 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+3DS: objects that survive a full collection are old at once, and smaller marking steps
+
+--- a/gc.c
++++ b/gc.c
+@@ -6712,6 +6712,13 @@
+     if (!RVALUE_PAGE_WB_UNPROTECTED(page, obj)) {
+ 	if (!RVALUE_OLD_P(obj)) {
+ 	    gc_report(3, objspace, "gc_aging: YOUNG: %s\n", obj_info(obj));
++#ifdef __3DS__
++	    /* What survives a full collection is old at once. Otherwise the next minor ones, which cannot be spread
++	     * over frames, go through all that a new map has just loaded: 45 ms in one frame. */
++	    if (is_full_marking(objspace)) {
++		RBASIC(obj)->flags = RVALUE_FLAGS_AGE_SET(RBASIC(obj)->flags, RVALUE_OLD_AGE - 1);
++	    }
++#endif
+ 	    RVALUE_AGE_INC(objspace, obj);
+ 	}
+ 	else if (is_full_marking(objspace)) {
+@@ -7848,7 +7855,7 @@
+ /* A full mark takes this CPU half a second, and the heap is mostly live objects, so there are too few
+  * pooled pages to spread it over. Keep each step small, and let the heap grow a little instead of
+  * finishing in one go. rb_gc_portal_frame_step() advances it once per frame as well. */
+-#define PORTAL_GC_STEP_SLOTS 3000
++#define PORTAL_GC_STEP_SLOTS 1000
+ #define PORTAL_GC_EXTRA_PAGES 128 /* 16 KiB each */
+ static int portal_gc_extra_pages;
+ #endif
