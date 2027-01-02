@@ -7,6 +7,7 @@
 #include <set>
 #include <ruby/debug.h>
 #include <utility>
+#include <vector>
 
 #include "binding-util.h"
 #include "gl3ds.h"
@@ -250,6 +251,60 @@ static VALUE remoteProfileStop(VALUE)
 	return rb_ary_new_from_args(3, total, lines, with);
 }
 
+/* Each time the garbage collector runs: how long, and what it finished. From remoteGcLog(true) on. */
+struct GcRun
+{
+	uint64_t start;
+	unsigned us;
+	bool begins, marked, swept;
+};
+static std::vector<GcRun> gcRuns;
+static GcRun gcNow;
+static uint64_t gcSince;
+static VALUE gcTrace;
+
+static void onGc(VALUE trace, void *)
+{
+	switch (rb_tracearg_event_flag(rb_tracearg_from_tracepoint(trace))) {
+	case RUBY_INTERNAL_EVENT_GC_ENTER:
+		gcNow = GcRun();
+		gcNow.start = svcGetSystemTick();
+		break;
+	case RUBY_INTERNAL_EVENT_GC_START: gcNow.begins = true; break;
+	case RUBY_INTERNAL_EVENT_GC_END_MARK: gcNow.marked = true; break;
+	case RUBY_INTERNAL_EVENT_GC_END_SWEEP: gcNow.swept = true; break;
+	case RUBY_INTERNAL_EVENT_GC_EXIT:
+		gcNow.us = (unsigned)((svcGetSystemTick() - gcNow.start) * 1000000 / SYSCLOCK_ARM11);
+		if (gcNow.start && gcRuns.size() < gcRuns.capacity()) gcRuns.push_back(gcNow);
+		break;
+	}
+}
+
+/* true: starts. false: [[seconds since then, microseconds, what happened], ...] */
+static VALUE remoteGcLog(VALUE, VALUE start)
+{
+	if (RTEST(start)) {
+		gcRuns.reserve(4000);
+		gcRuns.clear();
+		gcNow = GcRun();
+		gcSince = svcGetSystemTick();
+		if (!gcTrace) {
+			rb_gc_register_address(&gcTrace);
+			gcTrace = rb_tracepoint_new(0, RUBY_INTERNAL_EVENT_GC_ENTER | RUBY_INTERNAL_EVENT_GC_EXIT | RUBY_INTERNAL_EVENT_GC_START |
+			                               RUBY_INTERNAL_EVENT_GC_END_MARK | RUBY_INTERNAL_EVENT_GC_END_SWEEP, onGc, nullptr);
+		}
+		rb_tracepoint_enable(gcTrace);
+		return Qtrue;
+	}
+	if (!gcTrace) return Qnil;
+	rb_tracepoint_disable(gcTrace);
+	VALUE out = rb_ary_new();
+	for (const GcRun &g : gcRuns)
+		rb_ary_push(out, rb_ary_new_from_args(3, rb_float_new((double)(g.start - gcSince) / SYSCLOCK_ARM11), UINT2NUM(g.us),
+		                                      rb_sprintf("%s%s%s", g.begins ? "start " : "", g.marked ? "marked " : "", g.swept ? "swept" : "")));
+	return out;
+}
+
 static VALUE remoteReply(VALUE, VALUE text)
 {
 	StringValue(text);
@@ -265,6 +320,7 @@ void portalxpProfileBindingInit()
 	rb_define_module_function(remote, "message", RUBY_METHOD_FUNC(remoteMessage), 0);
 	rb_define_module_function(remote, "profile_start", RUBY_METHOD_FUNC(remoteProfileStart), 1);
 	rb_define_module_function(remote, "profile_stop", RUBY_METHOD_FUNC(remoteProfileStop), 0);
+	rb_define_module_function(remote, "gc_log", RUBY_METHOD_FUNC(remoteGcLog), 1);
 	rb_define_module_function(remote, "internals", RUBY_METHOD_FUNC(remoteInternals), 0);
 	rb_define_module_function(remote, "reply", RUBY_METHOD_FUNC(remoteReply), 1);
 #endif
