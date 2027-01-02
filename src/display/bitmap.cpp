@@ -664,6 +664,10 @@ struct ImageStore
     static const size_t MAX_IMAGE_BYTES = 6u << 20;
     static const size_t HEAP_RESERVE = 10u << 20;
     static const size_t LINEAR_RESERVE = 10u << 20; // for textures, when an image is added
+    /* The images of menus are many and small, and come back each time a menu opens: they are kept as long as
+     * there is some room. */
+    static const size_t SMALL_IMAGE_BYTES = 256u << 10;
+    static const size_t SMALL_RESERVE = 4u << 20;
 
     std::map<std::string, std::weak_ptr<PackedImage>> known;
     std::list<Image> recent; // most recent first
@@ -717,8 +721,9 @@ struct ImageStore
             bool keep = bytes + size <= MAX_BYTES;
             if (keep && !kept.inLinear())
             {
-                if (kept.moveToLinear(LINEAR_RESERVE)) room += size;
-                else if (room < HEAP_RESERVE) keep = false;
+                const bool small = size <= SMALL_IMAGE_BYTES;
+                if (kept.moveToLinear(small ? SMALL_RESERVE : LINEAR_RESERVE)) room += size;
+                else if (room < (small ? SMALL_RESERVE : HEAP_RESERVE)) keep = false;
             }
             if (keep)
             {
@@ -840,7 +845,7 @@ struct TextureSink : PackedImage::Sink
     }
     bool keep(size_t bytes) override
     {
-        return bytes <= (2u << 20) && roomToKeep;
+        return bytes <= ImageStore::SMALL_IMAGE_BYTES || (bytes <= (2u << 20) && roomToKeep);
     }
     void release()
     {
