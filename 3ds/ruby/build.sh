@@ -152,6 +152,7 @@ CONF_ARGS=(
       rb_cv_gcc_atomic_builtins=yes rb_cv_gcc_sync_builtins=no
       rb_cv_stack_grow_dir_arm=-1
       rb_cv_binary_elf=no
+      stack_protector=no # checks in functions with arrays: 5 % of a frame, and nothing to protect here
 )
 # The shim library takes part in configure's link tests, so its source counts too.
 CONF_ID="$( (printf '%s\n' "${CONF_ARGS[@]}"; cat "$HERE/shim/rb3ds_shim.c") | sha256sum | cut -d' ' -f1)"

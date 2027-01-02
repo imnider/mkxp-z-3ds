@@ -40,6 +40,9 @@
 #include "sharedstate.h"
 #include "eventthread.h"
 
+#ifdef __3DS__
+#include <SDL_timer.h>
+#endif
 #include <vector>
 #include "util/rapidcsv.h"
 
@@ -538,7 +541,22 @@ RB_METHOD(mkxpPowerState) {
     RB_UNUSED_PARAM;
     
     int secs, pct;
+#ifdef __3DS__
+    // Essentials asks in every frame, and the system service takes 1 ms to answer
+    static int lastSecs, lastPct;
+    static SDL_PowerState lastState;
+    static Uint32 asked = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (!asked || now - asked > 60 * 1000) {
+        lastState = SDL_GetPowerInfo(&lastSecs, &lastPct);
+        asked = now ? now : 1;
+    }
+    secs = lastSecs;
+    pct = lastPct;
+    SDL_PowerState ps = lastState;
+#else
     SDL_PowerState ps = SDL_GetPowerInfo(&secs, &pct);
+#endif
     
     VALUE hash = rb_hash_new();
     
@@ -1162,7 +1180,9 @@ static void showExc(VALUE exc, const BacktraceData &btData) {
 #endif
     Debug() << StringValueCStr(ds);
     
-    char *s = RSTRING_PTR(bt0);
+    // A copy: it is cut with zeros below, and the text of a Ruby string can be shared or read-only
+    std::string where(RSTRING_PTR(bt0), RSTRING_LEN(bt0));
+    char *s = &where[0];
     
     char line[16];
     std::string file(512, '\0');
