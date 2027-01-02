@@ -6,4 +6,5 @@
 
 // What the heap can still give: free blocks and the part malloc has not claimed yet. Cheap to ask, and
 // right to within a few KiB. Only for the game's thread.
-size_t heapFreeBytes();
+// recount: false to never stop for the 10 ms that putting the count right can take.
+size_t heapFreeBytes(bool recount = true);

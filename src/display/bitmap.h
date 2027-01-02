@@ -270,6 +270,12 @@ public:
     /* mkxp-z-3ds: drops image data kept only for speed */
     static bool freeOldestCached(); /* one of those kept for speed; false if none is left */
     static void freeCaches();
+    /* Reads images on a free core before the game asks for them, while there is memory. A new list takes the
+     * place of the last one. prepareStep: once per frame. */
+    static void prepare(const std::vector<std::string> &names);
+    static void prepareStep();
+    static size_t preparing(); /* how many are left */
+    static void prepareStop();
 #endif
 
 private:

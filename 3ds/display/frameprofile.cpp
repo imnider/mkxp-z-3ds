@@ -4,6 +4,7 @@
 #include "remote3ds.h"
 
 #include <map>
+#include <set>
 #include <ruby/debug.h>
 #include <utility>
 
@@ -23,7 +24,11 @@ static uint64_t frames;
 
 uint64_t portalxpProfileTicks() { return svcGetSystemTick(); }
 void portalxpProfileAdd(PortalXPProfileSlot slot, uint64_t t) { ticks[slot] += t; }
-void portalxpProfileFrame() { ++frames; }
+static void (*frameHook)() = nullptr; /* the sampling profiler, below */
+void portalxpProfileFrame() {
+	++frames;
+	if (frameHook) frameHook();
+}
 
 RB_METHOD(portalxpProfileRead) {
 	RB_UNUSED_PARAM;
@@ -152,15 +157,23 @@ static VALUE remoteInternals(VALUE)
 }
 
 /* Sampling profiler: a thread on another core asks, every millisecond, for the running Ruby code to be noted
- * down. Ruby does that at its next safe point, so a long C function counts for the line that called it. */
+ * down. Ruby does that at its next safe point, so each sample counts for the time since the last one: what a long
+ * C function took goes to the first thing after it, often what it calls itself at its end (Font#initialize after an
+ * image is loaded). With `longest`, only the frame that took the longest is kept. */
 static struct
 {
 	Thread thread;
 	volatile bool on;
-	unsigned samples;
-	std::map<std::pair<VALUE, int>, int> lines; /* innermost frame and line */
-	std::map<VALUE, int> with;                  /* methods with all they call */
-	VALUE keep;                                 /* the frames above, so that they are not collected */
+	struct Counts
+	{
+		unsigned us = 0;
+		std::map<std::pair<VALUE, int>, unsigned> lines; /* innermost frame and line, microseconds */
+		std::map<VALUE, unsigned> with;                  /* methods with all they call */
+	} now, best;
+	bool longest;
+	uint64_t last;
+	std::set<VALUE> known;
+	VALUE keep; /* the frames above, so that they are not collected */
 } sampler;
 
 static void takeSample(void *)
@@ -170,13 +183,25 @@ static void takeSample(void *)
 	int lines[64];
 	const int n = rb_profile_frames(0, 64, frames, lines);
 	if (n < 1) return;
-	sampler.samples++;
-	sampler.lines[std::make_pair(frames[0], lines[0])]++;
+	const uint64_t t = svcGetSystemTick();
+	const unsigned us = (unsigned)((t - sampler.last) * 1000000 / SYSCLOCK_ARM11);
+	sampler.last = t;
+	sampler.now.us += us;
+	sampler.now.lines[std::make_pair(frames[0], lines[0])] += us;
 	for (int i = 0; i < n; i++) {
 		bool seen = false;
 		for (int k = 0; k < i && !seen; k++) seen = frames[k] == frames[i];
-		if (!seen && sampler.with[frames[i]]++ == 0) rb_ary_push(sampler.keep, frames[i]);
+		if (seen) continue;
+		sampler.now.with[frames[i]] += us;
+		if (sampler.known.insert(frames[i]).second) rb_ary_push(sampler.keep, frames[i]);
 	}
+}
+
+static void sampledFrame()
+{
+	if (!sampler.on || !sampler.longest) return;
+	if (sampler.now.us > sampler.best.us) std::swap(sampler.now, sampler.best);
+	sampler.now = decltype(sampler.now)();
 }
 
 static void sampleLoop(void *)
@@ -187,39 +212,42 @@ static void sampleLoop(void *)
 	}
 }
 
-static VALUE remoteProfileStart(VALUE)
+static VALUE remoteProfileStart(VALUE, VALUE longest)
 {
 	if (sampler.on) return Qfalse;
-	sampler.samples = 0;
-	sampler.lines.clear();
-	sampler.with.clear();
+	sampler.now = sampler.best = decltype(sampler.now)();
+	sampler.known.clear();
+	sampler.longest = RTEST(longest);
+	sampler.last = svcGetSystemTick();
 	if (!sampler.keep) rb_gc_register_address(&sampler.keep);
 	sampler.keep = rb_ary_new();
+	frameHook = sampledFrame;
 	sampler.on = true;
 	sampler.thread = threadCreate(sampleLoop, nullptr, 16 * 1024, 0x20, 2, false);
 	if (!sampler.thread) sampler.on = false;
 	return sampler.on ? Qtrue : Qfalse;
 }
 
-/* [samples, { "method (file:line)" => n }, { "method" => n }] */
+/* [microseconds, { "method (file:line)" => microseconds }, { "method" => microseconds }] */
 static VALUE remoteProfileStop(VALUE)
 {
 	if (!sampler.on) return Qnil;
 	sampler.on = false;
 	threadJoin(sampler.thread, U64_MAX);
 	threadFree(sampler.thread);
+	const auto &kept = sampler.longest ? sampler.best : sampler.now;
 	VALUE lines = rb_hash_new(), with = rb_hash_new();
-	for (const auto &l : sampler.lines)
+	for (const auto &l : kept.lines)
 		rb_hash_aset(lines, rb_sprintf("%" PRIsVALUE " (%" PRIsVALUE ":%d)", rb_profile_frame_full_label(l.first.first),
-		                               rb_profile_frame_path(l.first.first), l.first.second), INT2NUM(l.second));
-	for (const auto &w : sampler.with) {
+		                               rb_profile_frame_path(l.first.first), l.first.second), UINT2NUM(l.second));
+	for (const auto &w : kept.with) {
 		VALUE name = rb_sprintf("%" PRIsVALUE, rb_profile_frame_full_label(w.first));
-		rb_hash_aset(with, name, INT2NUM(w.second + NUM2INT(rb_hash_lookup2(with, name, INT2FIX(0)))));
+		rb_hash_aset(with, name, UINT2NUM(w.second + NUM2UINT(rb_hash_lookup2(with, name, INT2FIX(0)))));
 	}
-	sampler.lines.clear();
-	sampler.with.clear();
+	VALUE total = UINT2NUM(kept.us);
+	sampler.now = sampler.best = decltype(sampler.now)();
 	sampler.keep = rb_ary_new();
-	return rb_ary_new_from_args(3, UINT2NUM(sampler.samples), lines, with);
+	return rb_ary_new_from_args(3, total, lines, with);
 }
 
 static VALUE remoteReply(VALUE, VALUE text)
@@ -235,7 +263,7 @@ void portalxpProfileBindingInit()
 #ifdef PORTALXP_REMOTE
 	VALUE remote = rb_define_module("PortalXPRemote");
 	rb_define_module_function(remote, "message", RUBY_METHOD_FUNC(remoteMessage), 0);
-	rb_define_module_function(remote, "profile_start", RUBY_METHOD_FUNC(remoteProfileStart), 0);
+	rb_define_module_function(remote, "profile_start", RUBY_METHOD_FUNC(remoteProfileStart), 1);
 	rb_define_module_function(remote, "profile_stop", RUBY_METHOD_FUNC(remoteProfileStop), 0);
 	rb_define_module_function(remote, "internals", RUBY_METHOD_FUNC(remoteInternals), 0);
 	rb_define_module_function(remote, "reply", RUBY_METHOD_FUNC(remoteReply), 1);

@@ -41,7 +41,7 @@ uint32_t bigEndian(const uint8_t *b) {
 const int PackedImage::STRIP;
 
 bool PackedImage::allowGaps = false;
-PackedImage::Times PackedImage::times;
+thread_local PackedImage::Times PackedImage::times;
 
 PackedImage::Timer::Timer(uint64_t &sum) : sum(sum), start(svcGetSystemTick()) {}
 PackedImage::Timer::~Timer() { sum += svcGetSystemTick() - start; }
@@ -151,6 +151,18 @@ bool PackedImage::moveToLinear(size_t reserve) {
 }
 
 std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &error, Sink *sink) {
+	return load(ops, error, sink, nullptr, 0);
+}
+
+std::shared_ptr<PackedImage> PackedImage::loadApart(SDL_RWops &ops, size_t maxBytes) {
+	std::vector<uint32_t> rows(1024 * STRIP);
+	std::string error;
+	auto image = load(ops, error, nullptr, rows.data(), maxBytes);
+	return error.empty() ? image : nullptr;
+}
+
+// ownRows: on another thread, see loadApart
+std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &error, Sink *sink, uint32_t *ownRows, size_t maxBytes) {
 	// signature, IHDR length and type, width, height, depth, color type, compression, filter, interlace
 	uint8_t head[29];
 	const bool whole = SDL_RWread(&ops, head, 1, sizeof head) == sizeof head;
@@ -158,6 +170,8 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 	if (!whole || png_sig_cmp(head, 0, 8) || memcmp(head + 12, "IHDR", 4)) return nullptr;
 	const uint32_t width = bigEndian(head + 16), height = bigEndian(head + 20);
 	if (head[28] != 0 || !width || !height || width > 32768 || height > 1u << 20) return nullptr;
+
+	if (ownRows && width > 1024) return nullptr;
 
 	// everything with a destructor lives outside the part that libpng can jump out of
 	auto image = std::make_shared<PackedImage>();
@@ -167,7 +181,7 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 	// a texture's width fits in the static buffer: no large block for the images loaded during play
 	Block wide;
 	if (width > 1024) wide.allocate((size_t)width * STRIP * 4, true, false);
-	uint32_t *const rows = wide.data ? (uint32_t *)wide.data : rowBuffer();
+	uint32_t *const rows = wide.data ? (uint32_t *)wide.data : ownRows ? ownRows : rowBuffer();
 	// libpng only for the files that the faster reader leaves to it
 	PngReader reader(readFile, &ops);
 	const uint64_t begin = svcGetSystemTick(), readBefore = times.read;
@@ -221,12 +235,13 @@ std::shared_ptr<PackedImage> PackedImage::load(SDL_RWops &ops, std::string &erro
 		times.upload += t2 - t1;
 		if (!packing) continue;
 		try {
-			image->strips.push_back(pack(rows, (size_t)n * width, false));
+			image->strips.push_back(pack(rows, (size_t)n * width, ownRows != nullptr));
 			bytes += image->strips.back().block.size;
+			if (ownRows && bytes > maxBytes) throw std::bad_alloc();
 			times.pack += svcGetSystemTick() - t2;
 			packing = !direct || sink->keep(bytes);
 		} catch (const std::bad_alloc &) {
-			if (!direct && allowGaps) {
+			if (!direct && !ownRows && allowGaps) {
 				image->strips.push_back(Strip());
 				gaps++;
 				continue;
@@ -293,6 +308,21 @@ size_t PackedImage::bytes() const {
 	return sum;
 }
 
+bool PackedImage::mayHide(int y) const {
+	const Strip &s = strips[y / STRIP];
+	if (s.kind == Strip::ONE_COLOR) return !(s.color >> 24);
+	if (s.kind == Strip::PIXELS) return true;
+	// colors that the strip does not use are 0 and come last: one of them is not a hidden pixel
+	const uint32_t *colors = (const uint32_t *)s.block.data;
+	int used = 256;
+	while (used > 0 && !colors[used - 1]) used--;
+	for (int i = 0; i < used; i++)
+		if (!(colors[i] >> 24)) return true;
+	if (used == 256) return false;
+	const uint8_t *index = s.block.data + 256 * 4; // 0 may also be a color of the image, the last one
+	return memchr(index, used, s.block.size - 256 * 4) != nullptr;
+}
+
 void PackedImage::copyRow(int x, int y, int count, uint32_t *out) const {
 	const Strip &s = strips[y / STRIP];
 	const size_t at = (size_t)(y % STRIP) * w + x;
@@ -303,6 +333,18 @@ void PackedImage::copyRow(int x, int y, int count, uint32_t *out) const {
 		memcpy(out, colors + at, (size_t)count * 4);
 	} else {
 		const uint8_t *index = s.block.data + 256 * 4 + at;
-		for (int i = 0; i < count; i++) out[i] = colors[index[i]];
+		// four pixels at a time: in most images they often are the same as the four before
+		uint32_t last = 0, a = colors[0], b = a, c = a, d = a;
+		int i = 0;
+		for (; i + 4 <= count; i += 4) {
+			uint32_t four;
+			memcpy(&four, index + i, 4);
+			if (four != last) {
+				last = four;
+				a = colors[four & 255], b = colors[four >> 8 & 255], c = colors[four >> 16 & 255], d = colors[four >> 24];
+			}
+			out[i] = a, out[i + 1] = b, out[i + 2] = c, out[i + 3] = d;
+		}
+		for (; i < count; i++) out[i] = colors[index[i]];
 	}
 }

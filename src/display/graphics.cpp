@@ -1299,6 +1299,9 @@ void Graphics::update(bool checkForShutdown) {
     
     p->checkSyncLock();
     
+#ifdef __3DS__
+    Bitmap::prepareStep();
+#endif
     
 #ifdef MKXPZ_STEAM
     if (STEAMSHIM_alive())
