@@ -1416,6 +1416,19 @@ void APIENTRY deleteTextures(GLsizei n, const GLuint *t) {
 void APIENTRY bindTexture(GLenum, GLuint t) { st.boundTex[st.activeUnit] = t; }
 
 // Copies rows of RGBA bytes (GL order: first row = t 0) into the tiled texture at (x, y).
+// A pixel that cannot be seen takes the colour of a visible one beside it. Images have any colour there, often
+// white, and where a sprite is drawn smoothed its edge mixes with it: a light line around everything.
+// 'above' and 'below' are the rows beside it; pixels are in memory as colour, colour, colour, alpha.
+inline u32 hiddenColour(const u32 *row, const u32 *above, const u32 *below, int col, int w) {
+	const int from = std::max(col - 1, 0), to = std::min(col + 1, w - 1);
+	if (above[col] >> 24) return above[col] & 0xFFFFFF;
+	if (below[col] >> 24) return below[col] & 0xFFFFFF;
+	for (const u32 *r : {row, above, below})
+		for (int i = from; i <= to; i++)
+			if (r[i] >> 24) return r[i] & 0xFFFFFF;
+	return 0;
+}
+
 void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *data, GLenum format) {
 	if (t.inVram) { // never: callers move the texture to linear memory first
 		warnOnce("BUG: CPU upload into a VRAM texture skipped");
@@ -1427,14 +1440,31 @@ void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *d
 	// whole texels (bytes in memory: A B G R)
 	u32 *dst = (u32 *)t.tex.data;
 	static u32 column[MAX_TEX]; // only the RGSS thread draws
+	static const u32 nothing[MAX_TEX] = {}; // beside the first and the last row
 	for (GLsizei col = 0; col < w; col++) column[col] = tiledOffset(x + col, 0, t.pw) / 4;
 	for (GLsizei row = 0; row < h; row++) {
 		const u32 *src = (const u32 *)(data + (size_t)row * rowLen * 4);
+		const u32 *above = row > 0 ? src - rowLen : nothing, *below = row + 1 < h ? src + rowLen : nothing;
 		u32 *line = dst + tiledOffset(0, t.ph - 1 - (y + row), t.pw) / 4;
-		if (format == GL_BGRA) {
-			for (GLsizei col = 0; col < w; col++) line[column[col]] = (src[col] << 8) | (src[col] >> 24);
-		} else {
-			for (GLsizei col = 0; col < w; col++) line[column[col]] = __builtin_bswap32(src[col]);
+		// Most hidden pixels have nothing beside them: in a run of them only one new column is looked at for each
+		u32 before = 0, here = 0;
+		bool run = false;
+		for (GLsizei col = 0; col < w; col++) {
+			u32 p = src[col];
+			if (p >> 24) {
+				run = false;
+			} else {
+				if (!run) {
+					before = col > 0 ? src[col - 1] | above[col - 1] | below[col - 1] : 0;
+					here = above[col] | below[col];
+					run = true;
+				}
+				const u32 next = col + 1 < w ? src[col + 1] | above[col + 1] | below[col + 1] : 0;
+				p = (before | here | next) >> 24 ? hiddenColour(src, above, below, col, w) : 0;
+				before = here;
+				here = next;
+			}
+			line[column[col]] = format == GL_BGRA ? (p << 8) | (p >> 24) : __builtin_bswap32(p);
 		}
 	}
 }
