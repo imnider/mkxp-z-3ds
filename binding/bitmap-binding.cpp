@@ -44,8 +44,12 @@ static const char *objAsStringPtr(VALUE obj) {
 
 #ifdef __3DS__
 /* PortalXPImages.prepare(names): reads these images on a free core, in this order, so that loading them later takes
- * a third of the time. Names as the game gives them to Bitmap.new. PortalXPImages.left: how many are missing. */
-static VALUE imagesPrepare(VALUE, VALUE list) {
+ * a third of the time. Names as the game gives them to Bitmap.new. A new list takes the place of the last one;
+ * prepare_first(names) goes before it instead. PortalXPImages.left: how many are missing.
+ * PortalXPImages.prepare_map(file): reads a map file there, for load_data and to know its images.
+ * PortalXPImages.take_map: a map that is ready, [file, number of its tileset, names of its characters], or nil. The
+ * number is 0 if it could not be read. */
+static std::vector<std::string> namesIn(VALUE list) {
     Check_Type(list, T_ARRAY);
     for (long i = 0; i < RARRAY_LEN(list); i++) Check_Type(rb_ary_entry(list, i), T_STRING);
     std::vector<std::string> names;
@@ -53,8 +57,34 @@ static VALUE imagesPrepare(VALUE, VALUE list) {
         VALUE name = rb_ary_entry(list, i);
         names.emplace_back(RSTRING_PTR(name), RSTRING_LEN(name));
     }
-    Bitmap::prepare(names);
+    return names;
+}
+
+static VALUE imagesPrepare(VALUE, VALUE list) {
+    Bitmap::prepare(namesIn(list));
     return Qnil;
+}
+
+static VALUE imagesPrepareFirst(VALUE, VALUE list) {
+    Bitmap::prepareFirst(namesIn(list));
+    return Qnil;
+}
+
+static VALUE imagesPrepareMap(VALUE, VALUE file) {
+    Check_Type(file, T_STRING);
+    Bitmap::prepareMap(std::string(RSTRING_PTR(file), RSTRING_LEN(file)));
+    return Qnil;
+}
+
+void keepMapFile(const std::string &name, const std::string &data); /* filesystem-binding.cpp */
+
+static VALUE imagesTakeMap(VALUE) {
+    Bitmap::PreparedMap map;
+    if (!Bitmap::takeMap(map)) return Qnil;
+    if (map.tileset) keepMapFile(map.file, map.data);
+    VALUE names = rb_ary_new();
+    for (const std::string &name : map.characters) rb_ary_push(names, rb_utf8_str_new(name.data(), name.size()));
+    return rb_ary_new_from_args(3, rb_utf8_str_new(map.file.data(), map.file.size()), INT2NUM(map.tileset), names);
 }
 
 static VALUE imagesLeft(VALUE) { return SIZET2NUM(Bitmap::preparing()); }
@@ -1010,6 +1040,9 @@ void bitmapBindingInit() {
 #ifdef __3DS__
     VALUE images = rb_define_module("PortalXPImages");
     rb_define_module_function(images, "prepare", RUBY_METHOD_FUNC(imagesPrepare), 1);
+    rb_define_module_function(images, "prepare_first", RUBY_METHOD_FUNC(imagesPrepareFirst), 1);
+    rb_define_module_function(images, "prepare_map", RUBY_METHOD_FUNC(imagesPrepareMap), 1);
+    rb_define_module_function(images, "take_map", RUBY_METHOD_FUNC(imagesTakeMap), 0);
     rb_define_module_function(images, "left", RUBY_METHOD_FUNC(imagesLeft), 0);
 #endif
     

@@ -273,6 +273,16 @@ public:
     /* Reads images on a free core before the game asks for them, while there is memory. A new list takes the
      * place of the last one. prepareStep: once per frame. */
     static void prepare(const std::vector<std::string> &names);
+    static void prepareFirst(const std::vector<std::string> &names); /* before those of the list */
+    /* Reads a map on that core too, for the names of its images. Before any image. */
+    struct PreparedMap
+    {
+        std::string file, data; /* data: the whole file */
+        int tileset = 0;        /* 0: it could not be read */
+        std::vector<std::string> characters;
+    };
+    static void prepareMap(const std::string &file);
+    static bool takeMap(PreparedMap &map); /* one that is ready; false if there is none */
     static void prepareStep();
     static size_t preparing(); /* how many are left */
     static void prepareStop();

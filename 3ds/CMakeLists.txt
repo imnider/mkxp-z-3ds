@@ -96,7 +96,7 @@ list(TRANSFORM UPSTREAM_SOURCES PREPEND "${MKXP_ROOT}/")
 set(PLATFORM_SOURCES
   platform/main3ds.cpp platform/eventthread3ds.cpp platform/filesystemImpl3ds.cpp
   platform/systemImpl3ds.cpp platform/audio3ds.cpp platform/net3ds.cpp platform/gamepicker.cpp
-  platform/memory3ds.cpp platform/filecache.cpp platform/midi/midisynth.cpp
+  platform/memory3ds.cpp platform/filecache.cpp platform/mapscan.cpp platform/midi/midisynth.cpp
   display/gl3ds.cpp display/packedimage.cpp display/pngreader.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
   display/frameprofile.cpp)
 
