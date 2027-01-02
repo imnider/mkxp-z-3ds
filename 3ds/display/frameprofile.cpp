@@ -3,6 +3,9 @@
 #include "frameprofile.h"
 #include "remote3ds.h"
 
+#include <map>
+#include <utility>
+
 #include "binding-util.h"
 #include "gl3ds.h"
 #include "packedimage.h"
@@ -112,6 +115,41 @@ static VALUE remoteMessage(VALUE)
 	return portalxpRemoteMessage(text) ? rb_utf8_str_new(text.data(), text.size()) : Qnil;
 }
 
+/* Ruby's internal objects (T_IMEMO) by kind and, where they have one, method: { "callcache update" => 12 }.
+ * Reads the layouts of Ruby 3.1 (internal/imemo.h, vm_callinfo.h, method.h) as words. To find leaks. */
+extern "C" void rb_objspace_each_objects(int (*)(void *, void *, size_t, void *), void *);
+
+static int countInternals(void *start, void *end, size_t stride, void *data)
+{
+	std::map<std::pair<int, VALUE>, int> &counts = *static_cast<std::map<std::pair<int, VALUE>, int> *>(data);
+	for (char *at = (char *)start; at < (char *)end; at += stride) {
+		const VALUE *o = (const VALUE *)at;
+		if ((o[0] & RUBY_T_MASK) != RUBY_T_IMEMO) continue;
+		const int kind = (o[0] >> FL_USHIFT) & 15;
+		VALUE id = 0;
+		if (kind == 6) id = o[3];
+		else if (kind == 11) id = o[2];
+		else if (kind == 12 && o[2]) id = ((const VALUE *)o[2])[3];
+		counts[std::make_pair(kind, id)]++;
+	}
+	return 0;
+}
+
+static VALUE remoteInternals(VALUE)
+{
+	static const char *const kinds[] = {"env", "cref", "svar", "throw", "ifunc", "memo", "ment", "iseq", "tmpbuf",
+	                                    "ast", "strterm", "callinfo", "callcache", "constcache", "?", "?"};
+	rb_gc();
+	std::map<std::pair<int, VALUE>, int> counts;
+	rb_objspace_each_objects(countInternals, &counts);
+	VALUE out = rb_hash_new();
+	for (const auto &c : counts) {
+		const char *name = c.first.second ? rb_id2name((ID)c.first.second) : nullptr;
+		rb_hash_aset(out, rb_sprintf("%s %s", kinds[c.first.first], name ? name : "-"), INT2NUM(c.second));
+	}
+	return out;
+}
+
 static VALUE remoteReply(VALUE, VALUE text)
 {
 	StringValue(text);
@@ -125,6 +163,7 @@ void portalxpProfileBindingInit()
 #ifdef PORTALXP_REMOTE
 	VALUE remote = rb_define_module("PortalXPRemote");
 	rb_define_module_function(remote, "message", RUBY_METHOD_FUNC(remoteMessage), 0);
+	rb_define_module_function(remote, "internals", RUBY_METHOD_FUNC(remoteInternals), 0);
 	rb_define_module_function(remote, "reply", RUBY_METHOD_FUNC(remoteReply), 1);
 #endif
 	VALUE mod = rb_define_module("PortalXPProfile");

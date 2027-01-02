@@ -50,6 +50,7 @@ calls `RUBY_INIT_STACK`: with main()'s stack, give it a large stack
 | 0005 cont | fiber pool starts with 2 stacks instead of 8 (zeroed heap memory: ~0.65 instead of ~2.6 MB at boot); if allocating 2 fails there is no smaller fallback |
 | 0006 compile | `IS_INSN_ID`, branch jump threading and `optimize_checktype` check the element type first: with devkitARM's short enums `insn_id` is one byte, and on an ADJUST element `INSN_OF()` read the low byte of its label pointer, which matched `jump` for some heap addresses and crashed the peephole optimizer while large scripts compiled (depends on heap addresses; rmxp3ds engine check `compile_next_loops`) |
 | 0007 gc | full collections advance in small steps, also once per frame (`rb_gc_portal_frame_step`) |
+| 0008 vm | with 32-bit pointers every `super` made a call info object, and the method caches of a class kept each one for good when receivers alternate: a leak, 13 MB in an hour of Essentials. `super` keeps its call info while the method is the same, and equal ones count as the same |
 
 ## Shim (`shim/`)
 POSIX pieces newlib/libctru lack: `<sys/mman.h>` with anonymous `mmap` on `memalign` (Fiber

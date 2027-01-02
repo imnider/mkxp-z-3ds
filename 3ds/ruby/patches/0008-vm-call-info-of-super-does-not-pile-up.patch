@@ -1,0 +1,53 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+3DS: no new call info for each super, and equal ones count as the same
+
+With 32-bit pointers a call info is an object of its own. Each super made one, and when the class of the receiver
+changed from call to call, each was kept for good in the table of the class: 13 MB in an hour of Essentials.
+
+--- a/vm_insnhelper.c
++++ b/vm_insnhelper.c
+@@ -1770,6 +1770,19 @@
+ 
+ static const rb_callable_method_entry_t *check_overloaded_cme(const rb_callable_method_entry_t *cme, const struct rb_callinfo * const ci);
+ 
++/* 3DS: on 32-bit processors a call info is always an object (no USE_EMBED_CI), and two that say the same
++ * are not the same pointer. */
++static inline bool
++vm_ci_same(const struct rb_callinfo *a, const struct rb_callinfo *b)
++{
++    if (a == b) return true;
++    if (vm_ci_mid(a) != vm_ci_mid(b) || vm_ci_flag(a) != vm_ci_flag(b) || vm_ci_argc(a) != vm_ci_argc(b)) return false;
++    const struct rb_callinfo_kwarg *ka = vm_ci_kwarg(a), *kb = vm_ci_kwarg(b);
++    if (ka == kb) return true;
++    return ka && kb && ka->keyword_len == kb->keyword_len &&
++           memcmp(ka->keywords, kb->keywords, sizeof(VALUE) * ka->keyword_len) == 0;
++}
++
+ static const struct rb_callcache *
+ vm_search_cc(const VALUE klass, const struct rb_callinfo * const ci)
+ {
+@@ -1798,7 +1811,7 @@
+                     VM_ASSERT(vm_ci_p(ccs_ci));
+                     VM_ASSERT(IMEMO_TYPE_P(ccs_cc, imemo_callcache));
+ 
+-                    if (ccs_ci == ci) { // TODO: equality
++                    if (vm_ci_same(ccs_ci, ci)) { /* 3DS: was ccs_ci == ci */
+                         RB_DEBUG_COUNTER_INC(cc_found_in_ccs);
+ 
+                         VM_ASSERT(vm_cc_cme(ccs_cc)->called_id == mid);
+@@ -3868,6 +3881,7 @@
+ 
+     ID mid = me->def->original_id;
+ 
++    if (vm_ci_mid(cd->ci) != me->def->original_id) { /* 3DS: otherwise each super makes an object */
+     // update iseq. really? (TODO)
+     cd->ci = vm_ci_new_runtime(mid,
+                                vm_ci_flag(cd->ci),
+@@ -3875,6 +3889,7 @@
+                                vm_ci_kwarg(cd->ci));
+ 
+     RB_OBJ_WRITTEN(reg_cfp->iseq, Qundef, cd->ci);
++    }
+ 
+     const struct rb_callcache *cc;
+ 
