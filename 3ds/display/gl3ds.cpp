@@ -884,28 +884,50 @@ void setupTexEnv(const Program *prog, float alphaFactor = 1.0f) {
 		// bitmapBlit.frag (unit 0 source, unit 1 a copy of the destination):
 		//   co1 = src.a * opacity, w = dst.a * (1 - co1), a = co1 + w,
 		//   rgb = (co1 * src.rgb + w * dst.rgb) / a   (src.rgb where a == 0)
-		// The TEV cannot divide; this computes rgb = mix(src.rgb, dst.rgb, w), which is exact
-		// when dst.a is 0 or 1 (transparent or opaque destination pixels) and close in between.
-		// Stage 0: rgb = src, a = co1 (also into the combiner buffer, read by stage 2).
+		// That is rgb = mix(dst.rgb, src.rgb, t) with t = co1 / a. The TEV cannot divide. With
+		// g = 1 - a = (1 - co1) * (1 - dst.a), 1 / a is 1 + g + g^2 + g^3 + ..., and the stages compute
+		//   t = co1 * (1 + g) * (1 + g^2) + (1 - min(4 * dst.a, 1))
+		// which is exact where the source is empty or opaque (an empty pixel changes nothing, whatever is
+		// under it), and where the destination is opaque or empty (last term). In between it is at most
+		// g^4 too low. The color of stages 0 to 4 carries co1 and t.
+		const GPU_TEVOP_RGB rgbA = GPU_TEVOP_RGB_SRC_ALPHA, rgbC = GPU_TEVOP_RGB_SRC_COLOR, rgbNotA = GPU_TEVOP_RGB_ONE_MINUS_SRC_ALPHA;
+		const GPU_TEVOP_A aA = GPU_TEVOP_A_SRC_ALPHA, aNotA = GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA;
+		C3D_TexEnv *e1 = C3D_GetTexEnv(1), *e2 = C3D_GetTexEnv(2), *e3 = C3D_GetTexEnv(3), *e4 = C3D_GetTexEnv(4), *e5 = C3D_GetTexEnv(5);
+		// Stage 0: rgb = a = co1.
 		float c[4] = {0, 0, 0, uniform1(prog, "opacity", 1.0f)};
-		C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_TEXTURE0, GPU_TEXTURE0);
-		C3D_TexEnvFunc(e0, C3D_RGB, GPU_REPLACE);
-		C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT);
-		C3D_TexEnvFunc(e0, C3D_Alpha, GPU_MODULATE);
+		C3D_TexEnvSrc(e0, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT);
+		C3D_TexEnvOpRgb(e0, rgbA, rgbA, rgbA);
+		C3D_TexEnvFunc(e0, C3D_Both, GPU_MODULATE);
 		C3D_TexEnvColor(e0, packColor(c));
-		C3D_TexEnvBufUpdate(C3D_Alpha, BIT(0));
-		// Stage 1: a = dst.a * (1 - co1) = w.
-		C3D_TexEnv *e1 = C3D_GetTexEnv(1);
-		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_TEXTURE1, GPU_PREVIOUS, GPU_PREVIOUS);
-		C3D_TexEnvOpAlpha(e1, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA);
+		// Stage 1: a = g, also into the combiner buffer, read by stage 5.
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PREVIOUS);
+		C3D_TexEnvOpAlpha(e1, aNotA, aNotA, aA);
 		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_MODULATE);
-		// Stage 2: rgb = dst * w + src * (1 - w); a = w + co1 (buffer: stage 0's output).
-		C3D_TexEnv *e2 = C3D_GetTexEnv(2);
-		C3D_TexEnvSrc(e2, C3D_RGB, GPU_TEXTURE1, GPU_PREVIOUS, GPU_PREVIOUS);
-		C3D_TexEnvOpRgb(e2, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
-		C3D_TexEnvFunc(e2, C3D_RGB, GPU_INTERPOLATE);
-		C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS_BUFFER, GPU_PREVIOUS);
-		C3D_TexEnvFunc(e2, C3D_Alpha, GPU_ADD);
+		C3D_TexEnvBufUpdate(C3D_Alpha, BIT(1));
+		// Stage 2: rgb = co1 * (1 + g), a = g^2.
+		C3D_TexEnvSrc(e2, C3D_RGB, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+		C3D_TexEnvOpRgb(e2, rgbC, rgbA, rgbC);
+		C3D_TexEnvFunc(e2, C3D_RGB, GPU_MULTIPLY_ADD);
+		C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+		C3D_TexEnvFunc(e2, C3D_Alpha, GPU_MODULATE);
+		// Stage 3: rgb *= 1 + g^2, a = min(4 * dst.a, 1).
+		C3D_TexEnvSrc(e3, C3D_RGB, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+		C3D_TexEnvOpRgb(e3, rgbC, rgbA, rgbC);
+		C3D_TexEnvFunc(e3, C3D_RGB, GPU_MULTIPLY_ADD);
+		C3D_TexEnvSrc(e3, C3D_Alpha, GPU_TEXTURE1, GPU_TEXTURE1, GPU_TEXTURE1);
+		C3D_TexEnvFunc(e3, C3D_Alpha, GPU_REPLACE);
+		C3D_TexEnvScale(e3, C3D_Alpha, GPU_TEVSCALE_4);
+		// Stage 4: rgb = t.
+		C3D_TexEnvSrc(e4, C3D_RGB, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+		C3D_TexEnvOpRgb(e4, rgbC, rgbNotA, rgbC);
+		C3D_TexEnvFunc(e4, C3D_RGB, GPU_ADD);
+		// Stage 5: rgb = src * t + dst * (1 - t), a = 1 - g.
+		C3D_TexEnvSrc(e5, C3D_RGB, GPU_TEXTURE0, GPU_TEXTURE1, GPU_PREVIOUS);
+		C3D_TexEnvOpRgb(e5, rgbC, rgbC, rgbC);
+		C3D_TexEnvFunc(e5, C3D_RGB, GPU_INTERPOLATE);
+		C3D_TexEnvSrc(e5, C3D_Alpha, GPU_PREVIOUS_BUFFER, GPU_PREVIOUS_BUFFER, GPU_PREVIOUS_BUFFER);
+		C3D_TexEnvOpAlpha(e5, aNotA, aA, aA);
+		C3D_TexEnvFunc(e5, C3D_Alpha, GPU_REPLACE);
 		return;
 	}
 	case FragKind::TransSimple: {
