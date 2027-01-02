@@ -42,6 +42,24 @@ static const char *objAsStringPtr(VALUE obj) {
     return RSTRING_PTR(str);
 }
 
+#ifdef __3DS__
+/* PortalXPImages.prepare(names): reads these images on a free core, in this order, so that loading them later takes
+ * a third of the time. Names as the game gives them to Bitmap.new. PortalXPImages.left: how many are missing. */
+static VALUE imagesPrepare(VALUE, VALUE list) {
+    Check_Type(list, T_ARRAY);
+    for (long i = 0; i < RARRAY_LEN(list); i++) Check_Type(rb_ary_entry(list, i), T_STRING);
+    std::vector<std::string> names;
+    for (long i = 0; i < RARRAY_LEN(list); i++) {
+        VALUE name = rb_ary_entry(list, i);
+        names.emplace_back(RSTRING_PTR(name), RSTRING_LEN(name));
+    }
+    Bitmap::prepare(names);
+    return Qnil;
+}
+
+static VALUE imagesLeft(VALUE) { return SIZET2NUM(Bitmap::preparing()); }
+#endif
+
 void bitmapInitProps(Bitmap *b, VALUE self) {
     /* Wrap properties */
     VALUE fontKlass = rb_const_get(rb_cObject, rb_intern("Font"));
@@ -989,6 +1007,11 @@ void bitmapBindingInit() {
     
     _rb_define_method(klass, "mega?", bitmapGetMega);
     rb_define_singleton_method(klass, "max_size", RUBY_METHOD_FUNC(bitmapGetMaxSize), -1);
+#ifdef __3DS__
+    VALUE images = rb_define_module("PortalXPImages");
+    rb_define_module_function(images, "prepare", RUBY_METHOD_FUNC(imagesPrepare), 1);
+    rb_define_module_function(images, "left", RUBY_METHOD_FUNC(imagesLeft), 0);
+#endif
     
     _rb_define_method(klass, "animated?", bitmapGetAnimated);
     _rb_define_method(klass, "playing", bitmapGetPlaying);

@@ -1415,7 +1415,8 @@ void APIENTRY deleteTextures(GLsizei n, const GLuint *t) {
 
 void APIENTRY bindTexture(GLenum, GLuint t) { st.boundTex[st.activeUnit] = t; }
 
-// Copies rows of RGBA bytes (GL order: first row = t 0) into the tiled texture at (x, y).
+// Copying rows of RGBA bytes (GL order: first row = t 0) into a tiled texture at (x, y).
+//
 // A pixel that cannot be seen takes the colour of a visible one beside it. Images have any colour there, often
 // white, and where a sprite is drawn smoothed its edge mixes with it: a light line around everything.
 // 'above' and 'below' are the rows beside it; pixels are in memory as colour, colour, colour, alpha.
@@ -1429,47 +1430,118 @@ inline u32 hiddenColour(const u32 *row, const u32 *above, const u32 *below, int 
 	return 0;
 }
 
-void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *data, GLenum format) {
+const u32 NO_ROW[MAX_TEX] = {}; // beside the first and the last row
+
+inline u32 toTexel(u32 p, bool bgra) { return bgra ? (p << 8) | (p >> 24) : __builtin_bswap32(p); } // bytes A B G R
+
+// Which groups of 8 pixels of a row have a visible one, and which a hidden one: a bit each
+struct RowGroups {
+	static const int WORDS = MAX_TEX / 8 / 32;
+	u32 visible[WORDS], hidden[WORDS];
+	void read(const u32 *row, int w) {
+		memset(this, 0, sizeof *this);
+		for (int g = 0, col = 0; col < w; g++, col += 8) {
+			const u32 *p = row + col;
+			bool some, all;
+			if (col + 8 <= w) {
+				some = (p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) >> 24;
+				all = true;
+				if (some) // most are fully opaque: then no alpha has to be looked at on its own
+					all = (p[0] & p[1] & p[2] & p[3] & p[4] & p[5] & p[6] & p[7]) >> 24 == 255 ||
+					      (p[0] >> 24 && p[1] >> 24 && p[2] >> 24 && p[3] >> 24 && p[4] >> 24 && p[5] >> 24 && p[6] >> 24 && p[7] >> 24);
+				else all = false;
+			} else {
+				some = false, all = true;
+				for (int k = 0; k < w - col; k++) (p[k] >> 24 ? some : all) = p[k] >> 24 != 0;
+			}
+			visible[g >> 5] |= (u32)some << (g & 31);
+			hidden[g >> 5] |= (u32)!all << (g & 31);
+		}
+	}
+};
+
+// A block of 8x8 texels in the order of the GPU, from the block's upper left pixel; the texture is upside down.
+inline void writeBlock(u32 *out, const u32 *pixels, int rowLen, bool bgra) {
+	for (int half = 0; half < 4; half++) {
+		const u32 *r = pixels + (half & 2 ? 3 : 7) * rowLen + (half & 1 ? 4 : 0);
+		for (int quarter = 0; quarter < 4; quarter++) {
+			const u32 *low = r - (quarter & 2 ? 2 * rowLen : 0) + (quarter & 1 ? 2 : 0), *high = low - rowLen;
+			const u32 a = low[0], b = low[1], c = high[0], d = high[1];
+			out[0] = toTexel(a, bgra), out[1] = toTexel(b, bgra), out[2] = toTexel(c, bgra), out[3] = toTexel(d, bgra);
+			out += 4;
+		}
+	}
+}
+
+// over, under: the rows beside the first and the last one, if they are known
+void uploadRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h, const uint8_t *data, GLenum format,
+                const u32 *over = NO_ROW, const u32 *under = NO_ROW, bool mayHide = true) {
 	if (t.inVram) { // never: callers move the texture to linear memory first
 		warnOnce("BUG: CPU upload into a VRAM texture skipped");
 		return;
 	}
 	GLint rowLen = st.unpackRowLength > 0 ? st.unpackRowLength : w;
 	data += ((size_t)st.unpackSkipRows * rowLen + st.unpackSkipPixels) * 4;
-	// tiledOffset is a sum of an x part and a y part: compute each column's part once, then move
-	// whole texels (bytes in memory: A B G R)
 	u32 *dst = (u32 *)t.tex.data;
+	// tiledOffset is a sum of an x part and a y part: compute each column's part once, then move whole texels
 	static u32 column[MAX_TEX]; // only the RGSS thread draws
-	static const u32 nothing[MAX_TEX] = {}; // beside the first and the last row
+	const bool bgra = format == GL_BGRA;
+	const int blocks = x & 7 ? 0 : w / 8;
 	for (GLsizei col = 0; col < w; col++) column[col] = tiledOffset(x + col, 0, t.pw) / 4;
+	for (GLsizei row = 0; row < h;) {
+		const int fromBottom = t.ph - 1 - (y + row);
+		const int count = blocks && (fromBottom & 7) == 7 && row + 8 <= h ? 8 : 1;
+		const u32 *src = (const u32 *)(data + (size_t)row * rowLen * 4);
+		int done = 0;
+		if (count == 8) {
+			u32 *out = dst + tiledOffset(x, fromBottom - 7, t.pw) / 4;
+			for (int block = 0; block < blocks; block++) writeBlock(out + block * 64, src + block * 8, rowLen, bgra);
+			done = blocks * 8;
+		}
+		for (int k = 0; k < count && done < w; k++) {
+			u32 *line = dst + tiledOffset(0, fromBottom - k, t.pw) / 4;
+			for (GLsizei col = done; col < w; col++) line[column[col]] = toTexel(src[k * rowLen + col], bgra);
+		}
+		row += count;
+	}
+	if (!mayHide) return;
+	// The hidden pixels beside visible ones. Few groups have both, or touch one that has the other kind
+	RowGroups groups[3], *above = &groups[0], *here = &groups[1], *below = &groups[2];
+	above->read(over, w);
+	here->read((const u32 *)data, w);
 	for (GLsizei row = 0; row < h; row++) {
 		const u32 *src = (const u32 *)(data + (size_t)row * rowLen * 4);
-		const u32 *above = row > 0 ? src - rowLen : nothing, *below = row + 1 < h ? src + rowLen : nothing;
+		const u32 *up = row > 0 ? src - rowLen : over, *down = row + 1 < h ? src + rowLen : under;
+		below->read(down, w);
 		u32 *line = dst + tiledOffset(0, t.ph - 1 - (y + row), t.pw) / 4;
-		// Most hidden pixels have nothing beside them: in a run of them only one new column is looked at for each
-		u32 before = 0, here = 0;
-		bool run = false;
-		for (GLsizei col = 0; col < w; col++) {
-			u32 p = src[col];
-			if (p >> 24) {
-				run = false;
-			} else {
-				if (!run) {
-					before = col > 0 ? src[col - 1] | above[col - 1] | below[col - 1] : 0;
-					here = above[col] | below[col];
-					run = true;
-				}
-				const u32 next = col + 1 < w ? src[col + 1] | above[col + 1] | below[col + 1] : 0;
-				p = (before | here | next) >> 24 ? hiddenColour(src, above, below, col, w) : 0;
-				before = here;
-				here = next;
+		u32 seen[RowGroups::WORDS + 2] = {};
+		for (int i = 0; i < RowGroups::WORDS; i++) seen[i + 1] = above->visible[i] | here->visible[i] | below->visible[i];
+		for (int i = 0; i < RowGroups::WORDS; i++) {
+			const u32 near = seen[i + 1] | seen[i + 1] << 1 | seen[i + 1] >> 1 | seen[i] >> 31 | seen[i + 2] << 31;
+			for (u32 left = here->hidden[i] & near; left; left &= left - 1) {
+				const int first = (i * 32 + __builtin_ctz(left)) * 8;
+				for (int col = first; col < std::min<int>(first + 8, w); col++)
+					if (!(src[col] >> 24)) line[column[col]] = toTexel(hiddenColour(src, up, down, col, w), bgra);
 			}
-			line[column[col]] = format == GL_BGRA ? (p << 8) | (p >> 24) : __builtin_bswap32(p);
 		}
+		std::swap(above, here);
+		std::swap(here, below);
 	}
 }
 
-void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum, const GLvoid *data) {
+// Empties what an image of w x h leaves of its texture: below it and to its right
+void clearBeside(Tex &t) {
+	u32 *dst = (u32 *)t.tex.data;
+	const int lower = (t.ph - t.h + 7) / 8, left = t.w / 8, across = t.pw / 8;
+	memset(dst, 0, (size_t)lower * across * 64 * 4);
+	if (left < across)
+		for (int row = lower; row < t.ph / 8; row++) memset(dst + ((size_t)row * across + left) * 64, 0, (across - left) * 64 * 4);
+}
+
+bool flushLater = false; // a whole image comes at once: it is written back to memory at its end
+
+// rowsFollow: all of the image comes next, so only what it does not cover is emptied
+void newImage(GLsizei w, GLsizei h, GLenum format, const GLvoid *data, bool rowsFollow) {
 	PortalXPProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
 	Tex *t = texture(st.boundTex[st.activeUnit]);
 	if (!t) return;
@@ -1503,9 +1575,14 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 	} else {
 		prepareCpuWrite(*t, false); // same size: draws queued before keep the old content
 	}
-	memset(t->tex.data, 0, t->tex.size);
+	if (data || rowsFollow) clearBeside(*t);
+	else memset(t->tex.data, 0, t->tex.size);
 	if (data) uploadRect(*t, 0, 0, w, h, (const uint8_t *)data, format);
-	C3D_TexFlush(&t->tex);
+	if (!flushLater) C3D_TexFlush(&t->tex);
+}
+
+void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum, const GLvoid *data) {
+	newImage(w, h, format, data, false);
 }
 
 // Writes back the part of a texture that the CPU has just filled: a page of map tiles is 4 MB, a tile 4 KB.
@@ -1738,20 +1815,49 @@ void gl3dsTextureStats(unsigned *linearKb, unsigned *vramKb, unsigned *count, un
 	*linearKb = lin / 1024, *vramKb = vram / 1024, *count = n, *deadKb = dead / 1024;
 }
 
-size_t gl3dsHeapFree() { return heapFreeBytes(); }
+size_t gl3dsHeapFree(bool recount) { return heapFreeBytes(recount); }
+
+static void uploadRows(int y, int width, int count, const uint32_t *pixels, bool mayHide) {
+	PortalXPProfileScope prof_(RP_GLUPLOAD);
+	Tex *t = usable(st.boundTex[st.activeUnit]);
+	if (!t || !t->allocated || y < 0 || width > t->w || y + count > t->h) return;
+	if (!makeCpuAccessible(*t)) return;
+	prepareCpuWrite(*t, true);
+	// An image comes in several parts: the last row of one and the first of the next are beside each other
+	static struct {
+		const void *data = nullptr;
+		int y = 0, width = 0;
+		u32 rows[2][MAX_TEX];
+	} before; // of the last part, its last two rows
+	const bool follows = y > 0 && before.data == t->tex.data && before.y == y && before.width == width;
+	if (follows) uploadRect(*t, 0, y - 1, width, 1, (const uint8_t *)before.rows[1], GL_RGBA, before.rows[0], pixels);
+	uploadRect(*t, 0, y, width, count, (const uint8_t *)pixels, GL_RGBA, follows ? before.rows[1] : NO_ROW, NO_ROW, mayHide);
+	if (count > 1) memcpy(before.rows[0], pixels + (size_t)(count - 2) * width, width * 4);
+	else memset(before.rows[0], 0, width * 4);
+	memcpy(before.rows[1], pixels + (size_t)(count - 1) * width, width * 4);
+	before.data = t->tex.data, before.y = y + count, before.width = width;
+	if (flushLater) return;
+	// only these rows: the texture is upside down, in tiles of 8 rows
+	const int first = (t->ph - y - count) & ~7, last = (t->ph - y + (follows ? 1 : 0) + 7) & ~7;
+	GSPGPU_FlushDataCache((u8 *)t->tex.data + (size_t)first * t->pw * 4, (size_t)(last - first) * t->pw * 4);
+}
 
 void gl3dsUploadPacked(const PackedImage &image) {
+	flushLater = true;
 	gl3dsUploadBegin(image.width(), image.height());
 	u32 *const rows = PackedImage::rowBuffer();
 	for (int y = 0; y < image.height(); y += PackedImage::STRIP) {
 		const int n = std::min<int>(PackedImage::STRIP, image.height() - y);
 		for (int i = 0; i < n; i++) image.copyRow(0, y + i, image.width(), rows + (size_t)i * image.width());
-		gl3dsUploadRows(y, image.width(), n, rows);
+		uploadRows(y, image.width(), n, rows, image.mayHide(y));
 	}
+	flushLater = false;
+	Tex *t = usable(st.boundTex[st.activeUnit]);
+	if (t && t->allocated && !t->inVram) C3D_TexFlush(&t->tex);
 }
 
 void gl3dsUploadBegin(int width, int height) {
-	texImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	newImage(width, height, GL_RGBA, nullptr, true);
 }
 
 bool gl3dsFreeUnused() {
@@ -1770,17 +1876,7 @@ bool gl3dsCanDrawInto(int width, int height) {
 	return pw * ph * 4 <= 3u << 20;
 }
 
-void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels) {
-	PortalXPProfileScope prof_(RP_GLUPLOAD);
-	Tex *t = usable(st.boundTex[st.activeUnit]);
-	if (!t || !t->allocated || y < 0 || width > t->w || y + count > t->h) return;
-	if (!makeCpuAccessible(*t)) return;
-	prepareCpuWrite(*t, true);
-	uploadRect(*t, 0, y, width, count, (const uint8_t *)pixels, GL_RGBA);
-	// only these rows: the texture is upside down, in tiles of 8 rows
-	const int first = (t->ph - y - count) & ~7, last = (t->ph - y + 7) & ~7;
-	GSPGPU_FlushDataCache((u8 *)t->tex.data + (size_t)first * t->pw * 4, (size_t)(last - first) * t->pw * 4);
-}
+void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels) { uploadRows(y, width, count, pixels, true); }
 
 std::string gl3dsTextureSizes() {
 	struct Count { size_t bytes = 0; int all = 0, vram = 0; };

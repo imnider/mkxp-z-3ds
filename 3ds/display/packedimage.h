@@ -46,12 +46,15 @@ public:
 		explicit Timer(uint64_t &sum);
 		~Timer();
 	};
-	static Times times;
+	static thread_local Times times; // of the thread that asks
 
 	// Packs a PNG file. Null, with ops back at the start, if it is not a PNG or interlaced; null with
 	// an error if it cannot be read. With a sink that takes the image, the result may have no pixels:
 	// see complete().
 	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, std::string &error, Sink *sink = nullptr);
+	// The same on another thread, without touching anything of the RGSS thread: only heap, and no image wider
+	// than a texture or that takes more than maxBytes. Null if it was not possible.
+	static std::shared_ptr<PackedImage> loadApart(SDL_RWops &ops, size_t maxBytes);
 	bool complete() const { return h == 0 || !strips.empty(); }
 	// Whether rows are missing (allowGaps): not to be used again, there may be memory next time.
 	bool hasGaps() const { return gaps > 0; }
@@ -77,6 +80,8 @@ public:
 	int width() const { return w; }
 	int height() const { return h; }
 
+	// Whether the STRIP rows from y (a multiple of STRIP) may have pixels that cannot be seen.
+	bool mayHide(int y) const;
 	// Copies count pixels (RGBA bytes) from (x, y). The range must be inside the image.
 	void copyRow(int x, int y, int count, uint32_t *out) const;
 
@@ -101,6 +106,7 @@ private:
 		Block block;        // PALETTE: 256 colors, then a byte per pixel. PIXELS: RGBA
 	};
 
+	static std::shared_ptr<PackedImage> load(SDL_RWops &ops, std::string &error, Sink *sink, uint32_t *ownRows, size_t maxBytes);
 	static Strip pack(const uint32_t *pixels, size_t count, bool heapOnly);
 
 	int w = 0, h = 0;

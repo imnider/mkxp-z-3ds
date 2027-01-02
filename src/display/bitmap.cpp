@@ -26,6 +26,12 @@
 #include <unordered_map>
 #include "bitmap.h"
 
+#ifdef __3DS__
+#include <3ds.h>
+#include <atomic>
+#include <deque>
+#endif
+
 #include <SDL.h>
 #include <SDL_image.h>
 #include <SDL_ttf.h>
@@ -693,7 +699,7 @@ struct ImageStore
         return image;
     }
 
-    void put(const std::string &name, const Image &image)
+    void put(const std::string &name, const Image &image, bool recount = true)
     {
         if (known.size() >= 256)
             for (auto it = known.begin(); it != known.end();)
@@ -707,7 +713,7 @@ struct ImageStore
          * list holds it, it moves like the others. */
         size_t bytes = 0;
         const uint64_t t = svcGetSystemTick();
-        size_t room = gl3dsHeapFree();
+        size_t room = gl3dsHeapFree(recount);
         PackedImage::times.memory += svcGetSystemTick() - t;
         for (auto it = recent.begin(); it != recent.end();)
         {
@@ -738,9 +744,9 @@ struct ImageStore
     }
 
     /* Whether to pack an image that goes straight to a texture, to keep it */
-    static bool roomToKeep()
+    static bool roomToKeep(bool recount = true)
     {
-        const size_t heap = gl3dsHeapFree();
+        const size_t heap = gl3dsHeapFree(recount);
         return heap >= HEAP_RESERVE || (heap >= (4u << 20) && linearSpaceFree() >= LINEAR_RESERVE + (2u << 20));
     }
 
@@ -801,6 +807,12 @@ struct ImageStore
         }
     }
 
+    bool has(const std::string &name) const
+    {
+        auto it = known.find(name);
+        return it != known.end() && !it->second.expired();
+    }
+
     /* Frees what is kept only for speed */
     void clearRecent()
     {
@@ -809,6 +821,111 @@ struct ImageStore
     }
 };
 static ImageStore imageStore;
+
+/* Reads images on another thread for the image store, one at a time: the largest of a battle takes 70 ms, and its
+ * 25 images together nearly half a second. The thread runs on the core that only a New 3DS has free; without it
+ * nothing is prepared. */
+struct ImagePreparer
+{
+    static const size_t MAX_BYTES = 1u << 20; /* of one image, packed */
+    enum State { IDLE, READING, READY };
+
+    std::deque<std::string> names;
+    std::string name; /* the one being read */
+    ImageStore::Image image;
+    bool old = false; /* its file was written meanwhile */
+    std::atomic<int> state{IDLE};
+    std::atomic<bool> quit{false};
+    Thread thread = nullptr;
+    LightEvent wake;
+
+    struct Handler : FileSystem::OpenHandler
+    {
+        ImageStore::Image image;
+        bool tryRead(SDL_RWops &ops, const char *) override
+        {
+            image = PackedImage::loadApart(ops, MAX_BYTES);
+            SDL_RWclose(&ops);
+            return true;
+        }
+    };
+
+    static void run(void *arg)
+    {
+        ImagePreparer &p = *static_cast<ImagePreparer *>(arg);
+        for (;;)
+        {
+            LightEvent_Wait(&p.wake);
+            if (p.quit) return;
+            try
+            {
+                Handler handler;
+                shState->fileSystem().openRead(handler, p.name.c_str());
+                p.image = handler.image;
+            }
+            catch (const Exception &) {} /* not there: the game says so if it needs it */
+            catch (const std::exception &) {}
+            p.state = READY;
+        }
+    }
+
+    void start(const std::vector<std::string> &list)
+    {
+        if (!thread)
+        {
+            LightEvent_Init(&wake, RESET_ONESHOT);
+            thread = threadCreate(run, this, 64 * 1024, 0x3D, 2, false);
+            if (!thread) return;
+        }
+        names.assign(list.begin(), list.end());
+    }
+
+    void step()
+    {
+        if (state == READING) return;
+        if (state == READY)
+        {
+            if (image && !old && !imageStore.has(name)) imageStore.put(name, image, false);
+            image.reset();
+            state = IDLE;
+            return;
+        }
+        while (!names.empty() && imageStore.has(names.front())) names.pop_front();
+        if (names.empty()) return;
+        if (!ImageStore::roomToKeep(false))
+        {
+            names.clear();
+            return;
+        }
+        name = names.front();
+        names.pop_front();
+        old = false;
+        state = READING;
+        LightEvent_Signal(&wake);
+    }
+
+    size_t left() const { return names.size() + (state == IDLE ? 0 : 1); }
+
+    void forget(const std::string &written)
+    {
+        if (state != IDLE && ImageStore::plainName(name) == ImageStore::plainName(written)) old = true;
+    }
+
+    void stop()
+    {
+        names.clear();
+        if (!thread) return;
+        quit = true;
+        LightEvent_Signal(&wake);
+        threadJoin(thread, U64_MAX);
+        threadFree(thread);
+        thread = nullptr;
+        image.reset();
+        quit = false;
+        state = IDLE;
+    }
+};
+static ImagePreparer imagePreparer;
 #endif
 
 #ifdef __3DS__
@@ -3438,6 +3555,7 @@ void Bitmap::saveToFile(const char *filename)
 
 #ifdef __3DS__
     imageStore.forget(filename);
+    imagePreparer.forget(filename);
     p->ownMega();
     shState->fileSystem().forgetListing(filename);
 #endif
@@ -5082,6 +5200,11 @@ void Bitmap::freeCaches()
 {
     imageStore.clearRecent();
 }
+
+void Bitmap::prepare(const std::vector<std::string> &names) { imagePreparer.start(names); }
+void Bitmap::prepareStep() { imagePreparer.step(); }
+size_t Bitmap::preparing() { return imagePreparer.left(); }
+void Bitmap::prepareStop() { imagePreparer.stop(); }
 #endif
 
 void Bitmap::assumeRubyGC()

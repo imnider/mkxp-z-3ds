@@ -23,6 +23,7 @@
 
 #include "util.h"
 #include "filesystem.h"
+#include "bitmap.h"
 #include "graphics.h"
 #include "input.h"
 #include "audio.h"
@@ -216,6 +217,9 @@ void SharedState::initInstance(RGSSThreadData *threadData)
 
 void SharedState::finiInstance()
 {
+#ifdef __3DS__
+	Bitmap::prepareStop(); /* its thread reads through the file system */
+#endif
 	delete SharedState::instance->p->defaultFont;
 
 	delete SharedState::instance;

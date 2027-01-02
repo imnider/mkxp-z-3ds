@@ -42,7 +42,7 @@ bool gl3dsFreeUnused();
 bool gl3dsCanDrawInto(int width, int height);
 
 // What the heap can still give, in bytes (in pieces).
-size_t gl3dsHeapFree();
+size_t gl3dsHeapFree(bool recount = true);
 
 // Textures by size in memory, for diagnosis: "1024x1024 2, 512x512 9 (VRAM 1), ...", largest first.
 std::string gl3dsTextureSizes();

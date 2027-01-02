@@ -98,12 +98,12 @@ const std::terminate_handler previous = std::set_terminate(onTerminate);
 // mallinfo goes through every free block: 10 ms on the console after a while of play, and loading an
 // image asks twice. Between two calls of it the changes are counted here. The C library takes some
 // memory without passing here, so the count is put right every RECOUNT_MS.
-size_t heapFreeBytes() {
+size_t heapFreeBytes(bool recount) {
 	static const u64 RECOUNT_MS = 2000;
 	static u64 at = 0;
 	static int inUse = 0;
 	const u64 now = osGetTime();
-	if (!at || now - at >= RECOUNT_MS) {
+	if (!at || (recount && now - at >= RECOUNT_MS)) {
 		change.store(0, std::memory_order_relaxed);
 		inUse = (int)mallinfo().uordblks;
 		at = now;

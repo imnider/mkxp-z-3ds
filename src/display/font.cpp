@@ -32,6 +32,7 @@
 #include "debugwriter.h"
 
 #include <string>
+#include <set>
 #include <utility>
 #include <algorithm>
 #include <cctype>
@@ -710,6 +711,12 @@ static bool pickExistingFontName(const std::vector<std::string> &names,
 		}
 		else
 		{
+#ifdef __3DS__
+			/* once for each font: writing a line to the card takes 10 ms, and games choose the font again all the time */
+			static std::set<std::string> reported;
+			if (!reported.insert(names[i]).second)
+				continue;
+#endif
 			if (i == 0)
 			{
 				Debug() << "Primary font not found:" << names[i];
