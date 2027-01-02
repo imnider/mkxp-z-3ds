@@ -4,6 +4,7 @@
 #include "remote3ds.h"
 
 #include <map>
+#include <ruby/debug.h>
 #include <utility>
 
 #include "binding-util.h"
@@ -150,6 +151,77 @@ static VALUE remoteInternals(VALUE)
 	return out;
 }
 
+/* Sampling profiler: a thread on another core asks, every millisecond, for the running Ruby code to be noted
+ * down. Ruby does that at its next safe point, so a long C function counts for the line that called it. */
+static struct
+{
+	Thread thread;
+	volatile bool on;
+	unsigned samples;
+	std::map<std::pair<VALUE, int>, int> lines; /* innermost frame and line */
+	std::map<VALUE, int> with;                  /* methods with all they call */
+	VALUE keep;                                 /* the frames above, so that they are not collected */
+} sampler;
+
+static void takeSample(void *)
+{
+	if (!sampler.on) return;
+	VALUE frames[64];
+	int lines[64];
+	const int n = rb_profile_frames(0, 64, frames, lines);
+	if (n < 1) return;
+	sampler.samples++;
+	sampler.lines[std::make_pair(frames[0], lines[0])]++;
+	for (int i = 0; i < n; i++) {
+		bool seen = false;
+		for (int k = 0; k < i && !seen; k++) seen = frames[k] == frames[i];
+		if (!seen && sampler.with[frames[i]]++ == 0) rb_ary_push(sampler.keep, frames[i]);
+	}
+}
+
+static void sampleLoop(void *)
+{
+	while (sampler.on) {
+		svcSleepThread(1000 * 1000);
+		rb_postponed_job_register_one(0, takeSample, nullptr);
+	}
+}
+
+static VALUE remoteProfileStart(VALUE)
+{
+	if (sampler.on) return Qfalse;
+	sampler.samples = 0;
+	sampler.lines.clear();
+	sampler.with.clear();
+	if (!sampler.keep) rb_gc_register_address(&sampler.keep);
+	sampler.keep = rb_ary_new();
+	sampler.on = true;
+	sampler.thread = threadCreate(sampleLoop, nullptr, 16 * 1024, 0x20, 2, false);
+	if (!sampler.thread) sampler.on = false;
+	return sampler.on ? Qtrue : Qfalse;
+}
+
+/* [samples, { "method (file:line)" => n }, { "method" => n }] */
+static VALUE remoteProfileStop(VALUE)
+{
+	if (!sampler.on) return Qnil;
+	sampler.on = false;
+	threadJoin(sampler.thread, U64_MAX);
+	threadFree(sampler.thread);
+	VALUE lines = rb_hash_new(), with = rb_hash_new();
+	for (const auto &l : sampler.lines)
+		rb_hash_aset(lines, rb_sprintf("%" PRIsVALUE " (%" PRIsVALUE ":%d)", rb_profile_frame_full_label(l.first.first),
+		                               rb_profile_frame_path(l.first.first), l.first.second), INT2NUM(l.second));
+	for (const auto &w : sampler.with) {
+		VALUE name = rb_sprintf("%" PRIsVALUE, rb_profile_frame_full_label(w.first));
+		rb_hash_aset(with, name, INT2NUM(w.second + NUM2INT(rb_hash_lookup2(with, name, INT2FIX(0)))));
+	}
+	sampler.lines.clear();
+	sampler.with.clear();
+	sampler.keep = rb_ary_new();
+	return rb_ary_new_from_args(3, UINT2NUM(sampler.samples), lines, with);
+}
+
 static VALUE remoteReply(VALUE, VALUE text)
 {
 	StringValue(text);
@@ -163,6 +235,8 @@ void portalxpProfileBindingInit()
 #ifdef PORTALXP_REMOTE
 	VALUE remote = rb_define_module("PortalXPRemote");
 	rb_define_module_function(remote, "message", RUBY_METHOD_FUNC(remoteMessage), 0);
+	rb_define_module_function(remote, "profile_start", RUBY_METHOD_FUNC(remoteProfileStart), 0);
+	rb_define_module_function(remote, "profile_stop", RUBY_METHOD_FUNC(remoteProfileStop), 0);
 	rb_define_module_function(remote, "internals", RUBY_METHOD_FUNC(remoteInternals), 0);
 	rb_define_module_function(remote, "reply", RUBY_METHOD_FUNC(remoteReply), 1);
 #endif
