@@ -37,6 +37,7 @@
 #include "gl3ds.h"
 #include "keybindings.h"
 #include "rb3ds.h"
+#include "remote3ds.h"
 #include "sharedstate.h"
 
 // libctru: size of the main thread's stack (the event loop needs little).
@@ -149,6 +150,8 @@ int main(int argc, char *argv[]) {
 		error = std::string("cannot enter the game directory ") + gameDir;
 	}
 
+	if (!left && error.empty()) portalxpRemoteStart(gameDirStr);
+
 	SDL_SetMainReady();
 	if (!left && error.empty() && SDL_Init(SDL_INIT_TIMER) < 0) error = std::string("SDL_Init: ") + SDL_GetError();
 
@@ -167,7 +170,7 @@ int main(int argc, char *argv[]) {
 		} catch (const Exception &exc) {
 			error = exc.msg;
 		}
-		conf->customDataPath = saveDirectory(gameDirStr);
+		conf->customDataPath = portalxpRemoteSaves(saveDirectory(gameDirStr));
 		// rmxp3ds D15: render the game screen at 3DS height. mkxp-z's Hires mode scales the screen
 		// buffers by framebufferScalingFactor (bitmaps keep their size, hook in bitmap.cpp); the
 		// default factor fits RGSS1's 640x480 into 240 lines, mkxp.json can set another one.
@@ -224,7 +227,7 @@ int main(int argc, char *argv[]) {
 		for (int frame = 0; aptMainLoop() && !(autoexit && frame > 180); ++frame) {
 			gl3dsAptResumed(); // releases rendering paused for HOME/sleep (nothing renders any more)
 			hidScanInput();
-			if (hidKeysDown() & KEY_START) break;
+			if (((hidKeysDown() | portalxpRemoteKeys()) & KEY_START) || portalxpRemoteQuit()) break;
 			gfxFlushBuffers(); // the console writes to the cached framebuffer
 			gspWaitForVBlank();
 		}
@@ -233,6 +236,7 @@ int main(int argc, char *argv[]) {
 	// A stuck RGSS thread still uses everything below: end the process without tearing down.
 	if (stuck) svcExitProcess();
 
+	portalxpRemoteStop();
 	startWatchdog(); // also when the game ended by itself: the teardown below must not hang
 	portalxpExitStep("ending citro3d");
 	if (!gl3dsShutdown()) portalxpExitStep("GPU still busy after 2 s: citro3d left as it is");

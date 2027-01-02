@@ -1478,15 +1478,36 @@ void APIENTRY texImage2D(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLen
 	C3D_TexFlush(&t->tex);
 }
 
-void APIENTRY texSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum, const GLvoid *data) {
+// Writes back the part of a texture that the CPU has just filled: a page of map tiles is 4 MB, a tile 4 KB.
+// In memory each row of 8x8 blocks follows the one above, counted from the bottom of the image.
+void flushRect(Tex &t, GLint x, GLint y, GLsizei w, GLsizei h) {
+	const int top = t.ph - y - h, left = x / 8 * 8, right = std::min((x + w + 7) / 8 * 8, (int)t.pw);
+	if (w <= 0 || h <= 0) return;
+	if ((right - left) * 2 > t.pw) { // wide: in one piece
+		const int first = top / 8 * 8, last = std::min((top + h + 7) / 8 * 8, (int)t.ph);
+		GSPGPU_FlushDataCache((u32 *)t.tex.data + (size_t)first * t.pw, (size_t)(last - first) * t.pw * 4);
+		return;
+	}
+	for (int row = top / 8 * 8; row < top + h; row += 8)
+		GSPGPU_FlushDataCache((u32 *)t.tex.data + (size_t)row * t.pw + left * 8, (size_t)(right - left) * 8 * 4);
+}
+
+// unseen: no frame on its way to the screen shows this part, so it can change under the GPU
+void uploadPart(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, const GLvoid *data, bool unseen) {
 	PortalXPProfileScope prof_(RP_GLUPLOAD); // frame profile (frameprofile.h)
 	Tex *t = data ? usable(st.boundTex[st.activeUnit]) : nullptr;
 	if (!t) return;
 	if (x < 0 || y < 0 || x + w > t->w || y + h > t->h) return;
 	if (!makeCpuAccessible(*t)) return;
-	prepareCpuWrite(*t, true); // draws queued before must see the old content
+	const void *before = t->tex.data;
+	if (!unseen) prepareCpuWrite(*t, true); // draws queued before must see the old content
 	uploadRect(*t, x, y, w, h, (const uint8_t *)data, format);
-	C3D_TexFlush(&t->tex);
+	if (t->tex.data == before) flushRect(*t, x, y, w, h);
+	else C3D_TexFlush(&t->tex); // a copy, all of it new
+}
+
+void APIENTRY texSubImage2D(GLenum, GLint, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum, const GLvoid *data) {
+	uploadPart(x, y, w, h, format, data, false);
 }
 
 void APIENTRY texParameteri(GLenum, GLenum pname, GLint param) {
@@ -1663,6 +1684,10 @@ void APIENTRY deleteVertexArrays(GLsizei n, const GLuint *a) {
 }
 void APIENTRY bindVertexArray(GLuint a) { st.boundVertexArray = a; }
 } // namespace
+
+void gl3dsUploadUnseen(int x, int y, int width, int height, const void *pixels) {
+	uploadPart(x, y, width, height, GL_RGBA, pixels, true);
+}
 
 // Texture memory known to gl3ds (frame profile): allocated textures in linear memory and VRAM
 // (KiB) and their count, plus textures waiting for deferred deletion.
