@@ -14,7 +14,7 @@
 //   still in linear memory are done on the CPU, so bitmaps that are only filled stay there. When
 //   VRAM is full, the least recently used VRAM textures move back to linear memory.
 // - Framebuffers: a texture's render target is created when it is first drawn to. Framebuffer 0
-//   is the top screen (400x240 for mkxp-z; the physical framebuffer is rotated).
+//   is the top screen (800x480 for mkxp-z, see initC3D; the physical framebuffer is rotated).
 // - Programs: mkxp-z's programs are recognised by their embedded source (the pointers passed to
 //   ShaderSource). Vertex programs run on the CPU at draw time (projection, sprite matrix,
 //   translation, texture coordinates incl. padding, tilemap autotile animation); one pass-through
@@ -81,7 +81,7 @@ GLFunctions gl;
 namespace {
 
 // ---- conventions to verify on the GPU (see the engine/render checks in rmxp3ds) --------------
-// Top screen: mkxp-z draws a 400x240 window; the framebuffer is 240x400 (rotated). A window-space
+// Top screen: mkxp-z draws an 800x480 window; the framebuffer is 480x800 (rotated). A window-space
 // clip position (x, y) becomes (SCREEN_XX * y, SCREEN_YX * x) in framebuffer clip space: window y
 // runs along framebuffer x, window x against framebuffer y (verified with the render check).
 const float SCREEN_XX = 1.0f;
@@ -197,7 +197,7 @@ struct State {
 	GLenum blendEq = GL_FUNC_ADD;
 	GLenum blendSrcRgb = GL_ONE, blendDstRgb = GL_ZERO, blendSrcA = GL_ONE, blendDstA = GL_ZERO;
 	GLint scissor[4] = {0, 0, 0, 0};
-	GLint viewport[4] = {0, 0, 400, 240};
+	GLint viewport[4] = {0, 0, GL3DS_SCREEN_W, GL3DS_SCREEN_H};
 	GLint unpackRowLength = 0, unpackSkipRows = 0, unpackSkipPixels = 0;
 
 	// deferred deletions: released objects that a submitted or queued frame may still use
@@ -264,17 +264,32 @@ void onAptEvent(APT_HookType type, void *) {
 	}
 }
 
+// The top screen shows 800 pixels in a row on every model but the Old 2DS, whatever its size (libctru, gfxSetWide).
+bool hasWideScreen() {
+	u8 model = CFG_MODEL_2DS;
+	if (R_FAILED(cfguInit())) return false;
+	if (R_FAILED(CFGU_GetSystemModel(&model))) model = CFG_MODEL_2DS;
+	cfguExit();
+	return model != CFG_MODEL_2DS;
+}
+
+// The picture is drawn at 800x480, and the display hardware makes it smaller while it copies it: each pair of rows to
+// their mean for 800x240, or on an Old 2DS each 2x2 pixels for 400x240. Games are made for 512x384 or 640x480, so
+// no column is lost, and rows are averaged instead of left out.
 void initC3D() {
 	if (st.c3dReady) return;
 	RecursiveLock_Init(&gpuLock);
 	if (!C3D_Init(CMDBUF_BYTES)) throw Exception(Exception::MKXPError, "gl3ds: C3D_Init failed (out of linear memory)");
 	aptHook(&aptCookie, onAptEvent, nullptr); // after C3D_Init: runs before citro3d's hook
-	st.top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
+	const bool wide = hasWideScreen();
+	gfxSetWide(wide);
+	st.top = C3D_RenderTargetCreate(GL3DS_SCREEN_H, GL3DS_SCREEN_W, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
 	if (!st.top) throw Exception(Exception::MKXPError, "gl3ds: cannot create the top screen render target (out of VRAM)");
 	C3D_RenderTargetSetOutput(st.top, GFX_TOP, GFX_LEFT,
 	                          GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
 	                              GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-	                              GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+	                              GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+	                              GX_TRANSFER_SCALING(wide ? GX_TRANSFER_SCALE_X : GX_TRANSFER_SCALE_XY));
 	// DVLB_ParseFile reads u32 words and keeps pointers into the data: a 4-byte aligned copy that
 	// lives as long as the program (the embedded array is a byte array without alignment).
 	u32 *shbin = (u32 *)memalign(4, mkxp_shader_passthrough_shbin_len);
@@ -635,12 +650,12 @@ bool applyViewportScissor(bool screen, bool scissorOn, const Tex *target, bool f
 	const GLint *v = st.viewport;
 	if (fullTarget) {
 		if (screen)
-			C3D_SetViewport(0, 0, 240, 400);
+			C3D_SetViewport(0, 0, GL3DS_SCREEN_H, GL3DS_SCREEN_W);
 		else
 			C3D_SetViewport(0, 0, target->pw, target->ph);
 	} else if (screen) {
 		// rotated, see SCREEN_XX/SCREEN_YX
-		C3D_SetViewport(v[1], 400 - (v[0] + v[2]), v[3], v[2]);
+		C3D_SetViewport(v[1], GL3DS_SCREEN_W - (v[0] + v[2]), v[3], v[2]);
 	} else {
 		C3D_SetViewport(v[0], v[1], v[2], v[3]);
 	}
@@ -649,12 +664,12 @@ bool applyViewportScissor(bool screen, bool scissorOn, const Tex *target, bool f
 		return true;
 	}
 	// box clamped to the target (the PICA takes unsigned coordinates)
-	const GLint tw = screen ? 400 : target->pw, th = screen ? 240 : target->ph;
+	const GLint tw = screen ? GL3DS_SCREEN_W : target->pw, th = screen ? GL3DS_SCREEN_H : target->ph;
 	const GLint x0 = std::min(std::max(st.scissor[0], 0), tw), y0 = std::min(std::max(st.scissor[1], 0), th);
 	const GLint x1 = std::min(std::max(st.scissor[0] + st.scissor[2], x0), tw), y1 = std::min(std::max(st.scissor[1] + st.scissor[3], y0), th);
 	if (x0 >= x1 || y0 >= y1) return false;
 	if (screen)
-		C3D_SetScissor(GPU_SCISSOR_NORMAL, y0, 400 - x1, y1, 400 - x0);
+		C3D_SetScissor(GPU_SCISSOR_NORMAL, y0, GL3DS_SCREEN_W - x1, y1, GL3DS_SCREEN_W - x0);
 	else
 		C3D_SetScissor(GPU_SCISSOR_NORMAL, x0, y0, x1, y1);
 	return true;

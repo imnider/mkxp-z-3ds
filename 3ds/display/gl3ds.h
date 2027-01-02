@@ -5,6 +5,9 @@
 
 #include <string>
 
+// What mkxp-z takes for the window: twice the top screen, see initC3D in gl3ds.cpp
+enum { GL3DS_SCREEN_W = 800, GL3DS_SCREEN_H = 480 };
+
 // Ends the frame: shows what was drawn into framebuffer 0 on the top screen. Called by
 // Graphics where the desktop build calls SDL_GL_SwapWindow (hook in src/display/graphics.cpp).
 void gl3dsPresent();
