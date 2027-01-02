@@ -641,6 +641,11 @@ struct BitmapPrivate
         surf = surfConv;
     }
     
+#ifdef __3DS__
+    static const int FEW_PIXELS = 16;
+    mutable int pixelsRead = 0; /* one by one, see getPixel */
+#endif
+
     void onModified(bool freeSurface = true)
     {
         if (surface && freeSurface)
@@ -3450,13 +3455,20 @@ Color Bitmap::getPixel(int x, int y) const
     else
     {
 #ifdef __3DS__
-        /* No block for a copy of the whole bitmap: read only this pixel */
+        /* Games ask an image for one or two colors, and a copy of all of it takes 37 ms (384x874): only these pixels at
+         * first, and all when there are many. Also if there is no block for the copy. */
+        bool whole = p->pixelsRead >= BitmapPrivate::FEW_PIXELS;
         try
         {
-            createSurface();
+            if (whole) createSurface();
         }
         catch (const Exception &)
         {
+            whole = false;
+        }
+        if (!whole)
+        {
+            p->pixelsRead++;
             uint8_t rgba[4] = {};
             p->bindFBO();
             glState.viewport.pushSet(IntRect(0, 0, width(), height()));
