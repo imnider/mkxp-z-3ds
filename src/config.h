@@ -55,6 +55,11 @@ struct Config {
     bool enableHires;
     double textureScalingFactor;
     double framebufferScalingFactor;
+#ifdef __3DS__
+    /* mkxp-z-3ds: the game did not set the factor above, so it follows the size of its screen */
+    bool fitScreenBuffers = false;
+    static double screenBufferFactor(int width) { return width > 512 ? 512.0 / width : 1.0; }
+#endif
     double atlasScalingFactor;
     bool vsync;
     

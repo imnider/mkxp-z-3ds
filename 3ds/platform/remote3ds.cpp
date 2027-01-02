@@ -230,14 +230,21 @@ bool receiveFile(int fd, const std::string &path, size_t size, bool packed) {
 bool sendScreen(int fd, bool top) {
 	u16 w = 0, h = 0; // as in memory: columns of the screen
 	const gfxScreen_t screen = top ? GFX_TOP : GFX_BOTTOM;
+	// The next frame is written here while this one is sent: copy it first, right after the screen changes.
+	// Otherwise pictures of something that moves show a step that is not on the screen.
+	gspWaitForVBlank();
 	const u8 *pixels = gfxGetFramebuffer(screen, GFX_LEFT, &w, &h);
 	const unsigned bytes = gspGetBytesPerPixel(gfxGetScreenFormat(screen));
 	const size_t size = (size_t)w * h * bytes;
 	GSPGPU_InvalidateDataCache(pixels, size);
+	u8 *copy = (u8 *)malloc(size);
+	if (copy) memcpy(copy, pixels, size);
 	char head[64], line[32];
 	const int n = snprintf(line, sizeof line, "%u %u %u\n", w, h, bytes);
 	const int m = snprintf(head, sizeof head, "OK %u\n%s", (unsigned)(size + n), line);
-	return sendAll(fd, head, m) && sendAll(fd, pixels, size);
+	const bool sent = sendAll(fd, head, m) && sendAll(fd, copy ? copy : pixels, size);
+	free(copy);
+	return sent;
 }
 
 bool say(int fd, const std::string &text) {

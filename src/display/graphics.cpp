@@ -1155,7 +1155,13 @@ public:
     void metaBlitBufferFlippedScaled(const Vec2i &sourceSize, int scaleIsSpecial, bool forceNearestNeighbor=false) {
         GLMeta::blitRectangle(IntRect(0, 0, sourceSize.x, sourceSize.y),
                               IntRect(scOffset.x, scSize.y+scOffset.y, scSize.x, -scSize.y),
+#ifdef __3DS__
+                              // mkxp-z-3ds: 512 to 640 columns puts every fifth sample on the edge between two
+                              // pixels, and the GPU took either: straight lines looked bitten
+                              !forceNearestNeighbor && sourceSize != scSize);
+#else
                               !forceNearestNeighbor && GLMeta::smoothScalingMethod(scaleIsSpecial) == Bilinear);
+#endif
     }
     
     void redrawScreen() {
@@ -1583,6 +1589,11 @@ void Graphics::resizeScreen(int width, int height) {
     p->checkResize(true);
     
     Vec2i sizeLores(width, height);
+
+#ifdef __3DS__
+    if (shState->config().fitScreenBuffers)
+        shState->config().framebufferScalingFactor = Config::screenBufferFactor(width);
+#endif
 
     if (shState->config().enableHires) {
         double framebufferScalingFactor = shState->config().framebufferScalingFactor;

@@ -171,11 +171,14 @@ int main(int argc, char *argv[]) {
 			error = exc.msg;
 		}
 		conf->customDataPath = portalxpRemoteSaves(saveDirectory(gameDirStr));
-		// rmxp3ds D15: render the game screen at 3DS height. mkxp-z's Hires mode scales the screen
-		// buffers by framebufferScalingFactor (bitmaps keep their size, hook in bitmap.cpp); the
-		// default factor fits RGSS1's 640x480 into 240 lines, mkxp.json can set another one.
+		// The game is drawn at its own size if that is at most 512 wide, and made smaller once, at the end (gl3ds.cpp).
+		// Larger screens would need buffers of 1024x512, 2 MB each of the 6 MB of video memory: mkxp-z's Hires mode
+		// scales the screen buffers by framebufferScalingFactor (bitmaps keep their size, hook in bitmap.cpp).
 		conf->enableHires = true;
-		if (conf->framebufferScalingFactor == 1.0) conf->framebufferScalingFactor = 240.0 / 480.0;
+		if (conf->framebufferScalingFactor == 1.0) {
+			conf->fitScreenBuffers = true; // again when the game changes its size
+			conf->framebufferScalingFactor = Config::screenBufferFactor(640); // RGSS1 starts with 640x480
+		}
 		EventThread *eventThread = nullptr;
 		RGSSThreadData *rtData = nullptr;
 		if (error.empty()) {
@@ -183,8 +186,8 @@ int main(int argc, char *argv[]) {
 			TTF_Init();
 			eventThread = new EventThread;
 			rtData = new RGSSThreadData(eventThread, configArgv[0], nullptr, nullptr, 60, 1, *conf, nullptr);
-			rtData->windowSizeMsg.post(Vec2i(400, 240));
-			rtData->drawableSizeMsg.post(Vec2i(400, 240));
+			rtData->windowSizeMsg.post(Vec2i(GL3DS_SCREEN_W, GL3DS_SCREEN_H));
+			rtData->drawableSizeMsg.post(Vec2i(GL3DS_SCREEN_W, GL3DS_SCREEN_H));
 			rtData->bindingUpdateMsg.post(loadBindings(*conf));
 
 			s32 prio = 0x30;
