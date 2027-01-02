@@ -210,6 +210,11 @@ struct MapFiles {
 };
 static MapFiles mapFiles;
 
+/* A map read on another core: see PortalXPImages.prepare_map */
+void keepMapFile(const std::string &name, const std::string &data) {
+    if (!mapFiles.get(name.c_str())) mapFiles.put(name.c_str(), data.data(), data.size());
+}
+
 /* mkxp-z-3ds: maps already read. Making the objects of a map takes the console longer than reading its file,
  * and a game asks for the same few again and again: the town after every house, its neighbours, and a map
  * only to see which song it has. What the game gets is a copy of the parts that games change: the map, its

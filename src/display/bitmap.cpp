@@ -43,6 +43,7 @@
 #ifdef __3DS__
 #include "slowlog.h" // and <3ds.h>
 #include "packedimage.h"
+#include "mapscan.h"
 #include "gl3ds.h"
 // mkxp-z-3ds: Hires mode only sets the screen resolution (rmxp3ds D15: the game screen is
 // rendered at 3DS height); bitmaps get no high-res twins.
@@ -827,11 +828,16 @@ static ImageStore imageStore;
  * nothing is prepared. */
 struct ImagePreparer
 {
-    static const size_t MAX_BYTES = 1u << 20; /* of one image, packed */
+    /* Of one image, packed. The larger ones are tilesets, up to 2 MB, and only if this much of the heap stays free */
+    static const size_t MAX_BYTES = 1u << 20, MAX_LARGE = 2304u << 10, LEFT_FREE = 5u << 20;
+    static const size_t MAX_MAP = 256u << 10; /* the file */
     enum State { IDLE, READING, READY };
 
-    std::deque<std::string> names;
+    std::deque<std::string> names, maps;
     std::string name; /* the one being read */
+    bool isMap = false; /* name is a map */
+    Bitmap::PreparedMap map;
+    std::deque<Bitmap::PreparedMap> mapsReady;
     ImageStore::Image image;
     bool old = false; /* its file was written meanwhile */
     std::atomic<int> state{IDLE};
@@ -839,16 +845,36 @@ struct ImagePreparer
     Thread thread = nullptr;
     LightEvent wake;
 
+    size_t most = MAX_BYTES; /* for the one being read */
+
     struct Handler : FileSystem::OpenHandler
     {
+        size_t most;
         ImageStore::Image image;
         bool tryRead(SDL_RWops &ops, const char *) override
         {
-            image = PackedImage::loadApart(ops, MAX_BYTES);
+            image = PackedImage::loadApart(ops, most);
             SDL_RWclose(&ops);
             return true;
         }
     };
+
+    static void readMap(Bitmap::PreparedMap &map)
+    {
+        SDL_RWops ops;
+        shState->fileSystem().openReadRaw(ops, map.file.c_str(), false);
+        const Sint64 size = SDL_RWsize(&ops);
+        if (size > 0 && size <= (Sint64)MAX_MAP)
+        {
+            map.data.resize((size_t)size);
+            if (SDL_RWread(&ops, &map.data[0], 1, map.data.size()) != map.data.size()) map.data.clear();
+        }
+        SDL_RWclose(&ops);
+        MapScan found;
+        if (!scanMap((const uint8_t *)map.data.data(), map.data.size(), found)) return;
+        map.tileset = found.tileset;
+        map.characters.swap(found.characters);
+    }
 
     static void run(void *arg)
     {
@@ -859,9 +885,14 @@ struct ImagePreparer
             if (p.quit) return;
             try
             {
-                Handler handler;
-                shState->fileSystem().openRead(handler, p.name.c_str());
-                p.image = handler.image;
+                if (p.isMap) readMap(p.map);
+                else
+                {
+                    Handler handler;
+                    handler.most = p.most;
+                    shState->fileSystem().openRead(handler, p.name.c_str());
+                    p.image = handler.image;
+                }
             }
             catch (const Exception &) {} /* not there: the game says so if it needs it */
             catch (const std::exception &) {}
@@ -869,15 +900,21 @@ struct ImagePreparer
         }
     }
 
-    void start(const std::vector<std::string> &list)
+    bool start()
     {
-        if (!thread)
-        {
-            LightEvent_Init(&wake, RESET_ONESHOT);
-            thread = threadCreate(run, this, 64 * 1024, 0x3D, 2, false);
-            if (!thread) return;
-        }
-        names.assign(list.begin(), list.end());
+        if (thread) return true;
+        LightEvent_Init(&wake, RESET_ONESHOT);
+        thread = threadCreate(run, this, 64 * 1024, 0x3D, 2, false);
+        return thread != nullptr;
+    }
+
+    void read(const std::string &file, bool asMap)
+    {
+        name = file;
+        isMap = asMap;
+        old = false;
+        state = READING;
+        LightEvent_Signal(&wake);
     }
 
     void step()
@@ -885,9 +922,22 @@ struct ImagePreparer
         if (state == READING) return;
         if (state == READY)
         {
-            if (image && !old && !imageStore.has(name)) imageStore.put(name, image, false);
+            if (isMap)
+            {
+                if (old) map.data.clear(), map.tileset = 0;
+                mapsReady.push_back(std::move(map));
+            }
+            else if (image && !old && !imageStore.has(name)) imageStore.put(name, image, false);
             image.reset();
             state = IDLE;
+            return;
+        }
+        if (!maps.empty())
+        {
+            map = Bitmap::PreparedMap();
+            map.file = maps.front();
+            maps.pop_front();
+            read(map.file, true);
             return;
         }
         while (!names.empty() && imageStore.has(names.front())) names.pop_front();
@@ -897,14 +947,14 @@ struct ImagePreparer
             names.clear();
             return;
         }
-        name = names.front();
+        const std::string next = names.front();
         names.pop_front();
-        old = false;
-        state = READING;
-        LightEvent_Signal(&wake);
+        const size_t heap = gl3dsHeapFree(false);
+        most = std::min(std::max(heap > LEFT_FREE ? heap - LEFT_FREE : 0, MAX_BYTES + 0), MAX_LARGE + 0);
+        read(next, false);
     }
 
-    size_t left() const { return names.size() + (state == IDLE ? 0 : 1); }
+    size_t left() const { return maps.size() + names.size() + (state == IDLE ? 0 : 1); }
 
     void forget(const std::string &written)
     {
@@ -914,6 +964,8 @@ struct ImagePreparer
     void stop()
     {
         names.clear();
+        maps.clear();
+        mapsReady.clear();
         if (!thread) return;
         quit = true;
         LightEvent_Signal(&wake);
@@ -5201,7 +5253,25 @@ void Bitmap::freeCaches()
     imageStore.clearRecent();
 }
 
-void Bitmap::prepare(const std::vector<std::string> &names) { imagePreparer.start(names); }
+void Bitmap::prepare(const std::vector<std::string> &names)
+{
+    if (imagePreparer.start()) imagePreparer.names.assign(names.begin(), names.end());
+}
+void Bitmap::prepareFirst(const std::vector<std::string> &names)
+{
+    if (imagePreparer.start()) imagePreparer.names.insert(imagePreparer.names.begin(), names.begin(), names.end());
+}
+void Bitmap::prepareMap(const std::string &file)
+{
+    if (imagePreparer.start()) imagePreparer.maps.push_back(file);
+}
+bool Bitmap::takeMap(PreparedMap &map)
+{
+    if (imagePreparer.mapsReady.empty()) return false;
+    map = std::move(imagePreparer.mapsReady.front());
+    imagePreparer.mapsReady.pop_front();
+    return true;
+}
 void Bitmap::prepareStep() { imagePreparer.step(); }
 size_t Bitmap::preparing() { return imagePreparer.left(); }
 void Bitmap::prepareStop() { imagePreparer.stop(); }
