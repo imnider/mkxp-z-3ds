@@ -30,6 +30,10 @@ void gl3dsUploadPacked(const PackedImage &image);
 void gl3dsUploadBegin(int width, int height);
 void gl3dsUploadRows(int y, int width, int count, const uint32_t *pixels);
 
+// Changes a part (RGBA) of the bound texture that no frame of the last few has shown. Without that promise,
+// glTexSubImage2D must copy a texture that the GPU may still be reading: 30 ms for a page of map tiles.
+void gl3dsUploadUnseen(int x, int y, int width, int height, const void *pixels);
+
 // Gives back the memory of textures that are deleted but that the GPU may still be reading, and of images
 // kept for speed. False if there was nothing. Only for the RGSS thread.
 bool gl3dsFreeUnused();

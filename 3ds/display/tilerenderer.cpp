@@ -10,6 +10,7 @@
 #include "etc.h"
 #include "etc-internal.h"
 #include "gl-util.h"
+#include "gl3ds.h"
 #include "glstate.h"
 #include "graphics.h"
 #include "quad.h"
@@ -107,6 +108,7 @@ struct TileRendererPrivate
 
 	std::vector<TEX::ID> pages;
 	std::vector<int> freeSlots;   /* slot = page * SLOTS_PER_PAGE + index */
+	std::vector<unsigned> shown;  /* by slot: frame in which a removed source may have shown it last */
 	unsigned frame = KEEP_FRAMES; /* updates so far */
 	std::vector<Source> sources;
 
@@ -147,6 +149,7 @@ struct TileRendererPrivate
 			TEX::allocEmpty(PAGE, PAGE);
 			int page = (int)pages.size();
 			pages.push_back(tex);
+			shown.resize(pages.size() * SLOTS_PER_PAGE, 0);
 			for (int i = SLOTS_PER_PAGE - 1; i >= 0; --i)
 				freeSlots.push_back(page * SLOTS_PER_PAGE + i);
 		}
@@ -159,7 +162,11 @@ struct TileRendererPrivate
 	{
 		int page = slot / SLOTS_PER_PAGE, i = slot % SLOTS_PER_PAGE;
 		TEX::bind(pages[page]);
-		TEX::uploadSubImage((i % SLOTS_PER_ROW) * TILE, (i / SLOTS_PER_ROW) * TILE, TILE, TILE, tile, GL_RGBA);
+		const int x = (i % SLOTS_PER_ROW) * TILE, y = (i / SLOTS_PER_ROW) * TILE;
+		if (shown[slot] + KEEP_FRAMES <= frame)
+			gl3dsUploadUnseen(x, y, TILE, TILE, tile);
+		else
+			TEX::uploadSubImage(x, y, TILE, TILE, tile, GL_RGBA);
 	}
 
 	/* Current frame of an autotile source. */
@@ -463,8 +470,10 @@ void TileRenderer::removeSource(int handle)
 	Source &s = p->sources[handle];
 	s.disposedCon.disconnect();
 	for (int slot : s.slots)
-		if (slot >= 0)
-			p->freeSlots.push_back(slot);
+		if (slot >= 0) {
+			p->shown[slot] = p->frame;
+			p->freeSlots.insert(p->freeSlots.begin(), slot); /* others first: this one may be on the screen */
+		}
 	s = Source();
 }
 

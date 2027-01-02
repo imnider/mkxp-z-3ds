@@ -1137,6 +1137,11 @@ static void runRMXPScripts(BacktraceData &btData) {
 static void showExc(VALUE exc, const BacktraceData &btData) {
     VALUE bt = rb_funcall2(exc, rb_intern("backtrace"), 0, NULL);
     VALUE msg = rb_funcall2(exc, rb_intern("message"), 0, NULL);
+#ifdef __3DS__
+    // Out of memory comes without a backtrace (Ruby has made that exception beforehand)
+    if (!RB_TYPE_P(bt, T_ARRAY) || RARRAY_LEN(bt) == 0)
+        bt = rb_ary_new_from_args(1, rb_str_new_cstr("(no backtrace)"));
+#endif
     VALUE bt0 = rb_ary_entry(bt, 0);
     VALUE name = rb_class_path(rb_obj_class(exc));
     

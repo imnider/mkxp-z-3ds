@@ -9,6 +9,7 @@
 //   SHOT top|bottom      "WIDTH HEIGHT BYTES\n" and the pixels of the screen, as they are in memory
 //   GET PATH             a file under sdmc:/portal-xp/
 //   PUT PATH LENGTH      writes one (the bytes follow); never under saves/
+//   PUTZ PATH LENGTH     the same, the bytes are a zlib stream
 //   SAY TEXT             a line for a script of the game, and its reply
 //   RESTART PATH         closes this app and starts PATH (a .3dsx) with the same game
 //   QUIT                 closes the app
@@ -30,6 +31,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include <algorithm>
 
@@ -48,7 +50,9 @@ volatile bool stopping, quit;
 volatile u32 heldKeys;
 volatile u64 heldUntil;
 std::string key, game;
-char chunk[16 * 1024];
+char chunk[64 * 1024];
+char unpacked[64 * 1024];
+bool exclusive;
 
 LightLock textLock;
 std::string message, reply;
@@ -66,7 +70,7 @@ bool ready(int fd, short events, int ms) {
 		if (n < 0) return false;
 		if (n > 0) return (p.revents & events) != 0;
 		if (osGetTime() >= end) return false;
-		svcSleepThread(4 * 1000 * 1000LL); // poll with a timeout keeps the soc service busy for everyone
+		svcSleepThread(1000 * 1000LL); // poll with a timeout keeps the soc service busy for everyone
 	}
 	return false;
 }
@@ -74,9 +78,11 @@ bool ready(int fd, short events, int ms) {
 bool sendAll(int fd, const void *data, size_t size) {
 	const char *at = static_cast<const char *>(data);
 	while (size) {
-		if (!ready(fd, POLLOUT, IDLE_MS)) return false;
 		const ssize_t n = send(fd, at, std::min(size, sizeof chunk), 0);
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!ready(fd, POLLOUT, IDLE_MS)) return false;
+			continue;
+		}
 		if (n <= 0) return false;
 		at += n;
 		size -= n;
@@ -86,10 +92,10 @@ bool sendAll(int fd, const void *data, size_t size) {
 
 ssize_t receive(int fd, void *out, size_t size) {
 	for (;;) {
+		const ssize_t n = recv(fd, out, size, 0); // does not block
+		if (n > 0) return n;
+		if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
 		if (!ready(fd, POLLIN, IDLE_MS)) return -1;
-		const ssize_t n = recv(fd, out, size, 0);
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-		return n > 0 ? n : -1;
 	}
 }
 
@@ -172,18 +178,48 @@ bool sendFile(int fd, const std::string &path) {
 }
 
 // Written beside it first: a file is never left half written
-bool receiveFile(int fd, const std::string &path, size_t size) {
+bool receiveFile(int fd, const std::string &path, size_t size, bool packed) {
 	const std::string part = path + ".part";
 	FILE *f = fopen(part.c_str(), "wb");
 	bool written = f != nullptr;
+	if (f) setvbuf(f, nullptr, _IONBF, 0); // the pieces are large already
+	z_stream z;
+	memset(&z, 0, sizeof z);
+	if (packed && inflateInit(&z) != Z_OK) written = false;
+	int state = Z_OK;
+	size_t filled = 0;
+	const auto store = [&] {
+		written = written && fwrite(packed ? unpacked : chunk, 1, filled, f) == filled;
+		filled = 0;
+	};
 	for (size_t left = size; left;) {
-		const ssize_t n = receive(fd, chunk, std::min(left, sizeof chunk));
+		char *at = packed ? chunk : chunk + filled;
+		const ssize_t n = receive(fd, at, std::min(left, packed ? sizeof chunk : sizeof chunk - filled));
 		if (n <= 0) {
 			if (f) fclose(f);
+			if (packed) inflateEnd(&z);
+			remove(part.c_str());
 			return false;
 		}
-		written = written && fwrite(chunk, 1, n, f) == (size_t)n;
 		left -= n;
+		if (!packed) {
+			filled += n;
+			if (filled == sizeof chunk || !left) store();
+			continue;
+		}
+		z.next_in = (Bytef *)chunk;
+		z.avail_in = n;
+		while (written && state == Z_OK && (z.avail_in || z.avail_out == 0)) {
+			z.next_out = (Bytef *)unpacked + filled;
+			z.avail_out = sizeof unpacked - filled;
+			state = inflate(&z, Z_NO_FLUSH);
+			filled = sizeof unpacked - z.avail_out;
+			if (!z.avail_out || state == Z_STREAM_END) store();
+		}
+	}
+	if (packed) {
+		written = written && state == Z_STREAM_END;
+		inflateEnd(&z);
 	}
 	if (f) written = fclose(f) == 0 && written;
 	if (!written) return failed(fd, "cannot write it");
@@ -273,7 +309,7 @@ bool handle(int fd, const std::string &line) {
 	}
 	if (what == "SHOT") return sendScreen(fd, rest != "bottom");
 	if (what == "GET") return allowed(rest, false) ? sendFile(fd, rest) : failed(fd, "not allowed");
-	if (what == "PUT") {
+	if (what == "PUT" || what == "PUTZ") {
 		const size_t last = rest.rfind(' ');
 		unsigned size = 0;
 		if (last == std::string::npos || sscanf(rest.c_str() + last, "%u", &size) != 1) return failed(fd, "PUT PATH LENGTH");
@@ -282,7 +318,7 @@ bool handle(int fd, const std::string &line) {
 			failed(fd, "not allowed"); // the bytes that follow are not read
 			return false;
 		}
-		return receiveFile(fd, path, size);
+		return receiveFile(fd, path, size, what == "PUTZ");
 	}
 	if (what == "SAY") return say(fd, rest);
 	if (what == "RESTART") {
@@ -305,6 +341,13 @@ bool handle(int fd, const std::string &line) {
 	return failed(fd, "unknown request");
 }
 
+// What can be on its way at once: with the default of 8 KB and the delay of the Wi-Fi, a new build takes minutes
+void largeBuffers(int fd) {
+	const int size = 32 * 1024; // more is refused
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) != 0 || setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) != 0)
+		fprintf(stderr, "remote: small network buffers (%d)\n", errno);
+}
+
 int listenOn(int port) {
 	const int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
@@ -315,6 +358,7 @@ int listenOn(int port) {
 	at.sin_addr.s_addr = htonl(INADDR_ANY);
 	const int on = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+	largeBuffers(fd); // here too: the size is agreed on when a client connects
 	if (bind(fd, (struct sockaddr *)&at, sizeof at) == 0 && listen(fd, 1) == 0) return fd;
 	close(fd);
 	return -1;
@@ -340,6 +384,7 @@ void run(void *) {
 		}
 		const int fd = accept(server, nullptr, nullptr);
 		if (fd < 0) continue;
+		largeBuffers(fd);
 		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 		std::string line;
 		if (authenticate(fd))
@@ -382,6 +427,13 @@ void portalxpRemoteStart(const std::string &gameDir) {
 		return;
 	}
 	aptSetSleepAllowed(false);
+	// The Wi-Fi only for this connection: otherwise the console goes away to look for StreetPass
+	if (R_SUCCEEDED(ndmuInit())) {
+		exclusive = R_SUCCEEDED(NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE));
+		if (exclusive) NDMU_LockState();
+		else ndmuExit();
+	}
+	if (!exclusive) fprintf(stderr, "remote: the Wi-Fi is shared\n");
 	thread = threadCreate(run, nullptr, 32 * 1024, 0x3e, 2, false);
 	if (!thread) thread = threadCreate(run, nullptr, 32 * 1024, 0x3e, -2, false); // Old 3DS
 	const struct in_addr own = {(in_addr_t)gethostid()};
@@ -395,6 +447,12 @@ void portalxpRemoteStop() {
 		threadJoin(thread, 3000 * 1000 * 1000LL);
 		threadFree(thread);
 		thread = nullptr;
+	}
+	if (exclusive) {
+		NDMU_UnlockState();
+		NDMU_LeaveExclusiveState();
+		ndmuExit();
+		exclusive = false;
 	}
 	if (socBuffer) socExit();
 	socBuffer = nullptr;
