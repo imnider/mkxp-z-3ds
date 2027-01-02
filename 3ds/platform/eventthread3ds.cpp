@@ -15,6 +15,7 @@
 
 #include "debugwriter.h"
 #include "gl3ds.h"
+#include "remote3ds.h"
 #include "sharedstate.h"
 
 uint8_t EventThread::keyStates[];
@@ -76,7 +77,11 @@ void EventThread::process(RGSSThreadData &rtData) {
 			break;
 		}
 		hidScanInput();
-		u32 held = hidKeysHeld();
+		u32 held = hidKeysHeld() | portalxpRemoteKeys();
+		if (portalxpRemoteQuit()) {
+			rtData.rqTerm.set();
+			break;
+		}
 		ControllerState next;
 		memset(&next, 0, sizeof next);
 		for (const ButtonMap &m : buttonMap)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // frameprofile.cpp: see frameprofile.h. Ruby module PortalXPProfile (read).
 #include "frameprofile.h"
+#include "remote3ds.h"
 
 #include "binding-util.h"
 #include "gl3ds.h"
@@ -103,8 +104,29 @@ VALUE playMidi(VALUE, VALUE song, VALUE bank, VALUE seconds)
 	return rb_ary_new_from_args(4, rb_float_new(open), rb_float_new(play), UINT2NUM((unsigned)(s->sampleBytes / 1024)), INT2NUM(peak));
 }
 
+#ifdef PORTALXP_REMOTE
+/* PortalXPRemote: lines from the PC (remote3ds.h) for a script of the game, and its answers */
+static VALUE remoteMessage(VALUE)
+{
+	std::string text;
+	return portalxpRemoteMessage(text) ? rb_utf8_str_new(text.data(), text.size()) : Qnil;
+}
+
+static VALUE remoteReply(VALUE, VALUE text)
+{
+	StringValue(text);
+	portalxpRemoteReply(std::string(RSTRING_PTR(text), RSTRING_LEN(text)));
+	return Qnil;
+}
+#endif
+
 void portalxpProfileBindingInit()
 {
+#ifdef PORTALXP_REMOTE
+	VALUE remote = rb_define_module("PortalXPRemote");
+	rb_define_module_function(remote, "message", RUBY_METHOD_FUNC(remoteMessage), 0);
+	rb_define_module_function(remote, "reply", RUBY_METHOD_FUNC(remoteReply), 1);
+#endif
 	VALUE mod = rb_define_module("PortalXPProfile");
 	rb_define_module_function(mod, "texture_sizes", RUBY_METHOD_FUNC(textureSizes), 0);
 	rb_define_module_function(mod, "play_midi", RUBY_METHOD_FUNC(playMidi), 3);

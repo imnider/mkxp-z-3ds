@@ -100,6 +100,11 @@ set(PLATFORM_SOURCES
   display/gl3ds.cpp display/packedimage.cpp display/pngreader.cpp display/tilerenderer.cpp display/tilerenderer-binding.cpp
   display/frameprofile.cpp)
 
+option(PORTALXP_REMOTE "Remote control for tests over the network (never for releases)" OFF)
+if(PORTALXP_REMOTE)
+  list(APPEND PLATFORM_SOURCES platform/remote3ds.cpp)
+endif()
+
 add_executable(mkxp-z ${UPSTREAM_SOURCES} ${PLATFORM_SOURCES})
 add_dependencies(mkxp-z mkxp_embedded mkxp_git_hash)
 set_target_properties(mkxp-z PROPERTIES CXX_STANDARD 14 CXX_EXTENSIONS ON C_STANDARD 11 C_EXTENSIONS ON)
@@ -141,8 +146,15 @@ target_link_libraries(mkxp-z PRIVATE
   ${PHYSFS_STATIC_LDFLAGS} png16 jpeg ${FREETYPE_STATIC_LDFLAGS} iconv z m citro3d vorbisidec ogg
   -Wl,--end-group)
 
+set(APP_NAME "Portal XP")
+if(PORTALXP_REMOTE)
+  target_compile_definitions(mkxp-z PRIVATE PORTALXP_REMOTE)
+  target_link_libraries(mkxp-z PRIVATE mbedcrypto)
+  set(APP_NAME "Portal XP remote")
+endif()
+
 ctr_generate_smdh(mkxp-z.smdh
-  NAME "Portal XP"
+  NAME "${APP_NAME}"
   DESCRIPTION "RPG Maker XP games (mkxp-z)"
   AUTHOR "Portal XP contributors")
 ctr_create_3dsx(mkxp-z SMDH mkxp-z.smdh)
