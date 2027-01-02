@@ -929,7 +929,11 @@ struct GraphicsPrivate {
 #endif
 
         TEXFBO::init(frozenScene);
+#ifdef __3DS__
+        keepFrozenScene(false);
+#else
         TEXFBO::allocEmpty(frozenScene, scRes.x, scRes.y);
+#endif
         TEXFBO::linkFBO(frozenScene);
         
 #ifdef __3DS__
@@ -1126,6 +1130,15 @@ public:
         swapGLBufferImpl(screenSize, source, scaleIsSpecial, sourceSize, scaleIsSpecial, forceNearestNeighbor);
     }
     
+#ifdef __3DS__
+    /* mkxp-z-3ds: 1 MB that only transitions need, so it is there from freeze() to the end of transition() */
+    void keepFrozenScene(bool keep) {
+        const Vec2i size = keep ? scRes : Vec2i(8, 8);
+        if (frozenScene.width != size.x || frozenScene.height != size.y)
+            TEXFBO::allocEmpty(frozenScene, size.x, size.y);
+    }
+#endif
+
     void compositeToBuffer(TEXFBO &buffer) {
         compositeToBufferScaled(buffer, scRes.x, scRes.y);
     }
@@ -1341,6 +1354,9 @@ void Graphics::freeze() {
     p->checkShutDownReset();
     p->checkResize();
     
+#ifdef __3DS__
+    p->keepFrozenScene(true);
+#endif
     /* Capture scene into frozen buffer */
     p->compositeToBuffer(p->frozenScene);
 }
@@ -1451,6 +1467,9 @@ void Graphics::transition(int duration, const char *filename, int vague) {
     delete transMap;
     
     p->frozen = false;
+#ifdef __3DS__
+    p->keepFrozenScene(false);
+#endif
 }
 
 void Graphics::frameReset() {p->fpsLimiter.resetFrameAdjust();}
@@ -1617,7 +1636,11 @@ void Graphics::resizeScreen(int width, int height) {
     if (p->integerScaleActive)
         p->rebuildIntegerScaleBuffer();
     
+#ifdef __3DS__
+    p->keepFrozenScene(p->frozen);
+#else
     TEXFBO::allocEmpty(p->frozenScene, width, height);
+#endif
     
 #ifdef __3DS__
     // mkxp-z-3ds: transition quad and scissor box in game coordinates (see GraphicsPrivate; the
